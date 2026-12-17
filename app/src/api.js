@@ -64,7 +64,7 @@ const demoMsgs = {
   ],
 };
 
-const demoPerms = { send: true, images: false, chat: true };
+const demoPerms = { send: true, images: false, mode: "quick" };
 let demoDrafts = demoState === "borrador"
   ? [{ id: 7, chat_jid: "a", chat_name: "Andrea Paz", text: "Hola Andrea, confirmo: nos vemos mañana a las 10 en el consultorio. Llevo los papeles.", client: "Claude", state: "draft", created_ts: now - 20, error: null }]
   : [];
@@ -88,7 +88,7 @@ function mock(cmd, args) {
         downloading_model: false, model_error: null,
         mcp_config: JSON.stringify({ mcpServers: { colibri: { command: "/Applications/Colibrí.app/Contents/MacOS/colibri-app", args: ["mcp"] } } }, null, 2),
         data_dir: "~/Library/Application Support/colibri",
-        allow_send: demoPerms.send, allow_images: demoPerms.images, approve_in_chat: !!demoPerms.chat, connected_apps: demoApps.filter((a) => a.connected).map((a) => a.name),
+        allow_send: demoPerms.send, allow_images: demoPerms.images, send_mode: demoPerms.mode, connected_apps: demoApps.filter((a) => a.connected).map((a) => a.name),
         update: demoState === "actualizacion" ? { version: "0.3.0", notes: null } : null, updating: false, update_error: null, pending_drafts: demoDrafts.length,
       };
     case "list_chats": {
@@ -109,6 +109,9 @@ function mock(cmd, args) {
     case "decide_draft":
       demoDrafts = demoDrafts.filter((d) => d.id !== args.id);
       return true;
+    case "set_send_mode":
+      demoPerms.mode = args.mode;
+      return null;
     case "set_permission":
       demoPerms[args.what] = args.on;
       return null;

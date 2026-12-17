@@ -257,9 +257,15 @@ function DraftsSheet({ onClose, onChanged }) {
   );
 }
 
+const sendModes = [
+  { id: "direct", label: "Enviar directo", hint: "El mensaje sale en cuanto la IA lo pide, sin aviso de Colibrí. La única confirmación es la que muestre tu app de IA: si ahí eliges «permitir siempre», nadie revisará los mensajes y un texto malicioso que la IA lea podría hacerla escribir a tus contactos. Hay un tope de 10 envíos cada 10 minutos." },
+  { id: "quick", label: "Aviso rápido", hint: "Aparece un aviso con el mensaje y los botones Enviar o Descartar sobre lo que estés haciendo, sin abrir Colibrí." },
+  { id: "window", label: "Revisar aquí", hint: "El mensaje espera en esta ventana hasta que lo apruebes." },
+];
+
 const joinNames = (names) => (names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} y ${names.at(-1)}`);
 
-function ConnectSheet({ ov, onClose, onDownload, onPermission, onApps }) {
+function ConnectSheet({ ov, onClose, onDownload, onPermission, onSendMode, onApps }) {
   const [copied, setCopied] = useState(false);
   const [apps, setApps] = useState([]);
   const [just, setJust] = useState(null);
@@ -337,8 +343,15 @@ function ConnectSheet({ ov, onClose, onDownload, onPermission, onApps }) {
         </div>
         {ov.allow_send && (
           <div className="perm">
-            <Switch checked={ov.approve_in_chat} onChange={(v) => onPermission("chat", v)} label="Aprobar con un aviso rápido" />
-            <p className="hint">Al preparar la IA un mensaje, aparece un aviso con Enviar o Descartar sobre lo que estés haciendo, sin abrir Colibrí. Apagado: el mensaje espera en esta ventana.</p>
+            <div className="perm-row">
+              <span className="perm-title">Antes de enviar</span>
+              <div className="segmented" role="radiogroup" aria-label="Antes de enviar">
+                {sendModes.map((m) => (
+                  <button key={m.id} role="radio" aria-checked={ov.send_mode === m.id} className={ov.send_mode === m.id ? "on" : ""} onClick={() => onSendMode(m.id)}>{m.label}</button>
+                ))}
+              </div>
+            </div>
+            <p className={`hint${ov.send_mode === "direct" ? " warn" : ""}`}>{sendModes.find((m) => m.id === ov.send_mode)?.hint}</p>
           </div>
         )}
         <div className="perm">
@@ -526,9 +539,9 @@ export default function App() {
   const seenDrafts = useRef(0);
   useEffect(() => {
     const n = ov?.pending_drafts ?? 0;
-    if (n > seenDrafts.current && !ov?.approve_in_chat) setSheet("drafts");
+    if (n > seenDrafts.current && ov?.send_mode === "window") setSheet("drafts");
     seenDrafts.current = n;
-  }, [ov?.pending_drafts, ov?.approve_in_chat]);
+  }, [ov?.pending_drafts, ov?.send_mode]);
 
   const importChat = async () => {
     const file = await pickChatFile();
@@ -648,6 +661,7 @@ export default function App() {
           onClose={() => setSheet(null)}
           onDownload={() => call("download_model").then(refresh)}
           onPermission={(what, on) => call("set_permission", { what, on }).then(refresh)}
+          onSendMode={(mode) => call("set_send_mode", { mode }).then(refresh)}
           onApps={refresh}
         />
       )}

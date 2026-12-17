@@ -742,6 +742,43 @@ impl Store {
         self.meta_get(key).as_deref() == Some("1")
     }
 
+    /// Cómo se aprueban los envíos: "direct" (sin aviso de Colibrí), "quick"
+    /// (aviso del sistema, por defecto) o "window" (en la ventana).
+    pub fn send_mode(&self) -> &'static str {
+        match self.meta_get("send_mode").as_deref() {
+            Some("direct") => "direct",
+            Some("window") => "window",
+            Some("quick") => "quick",
+            // Instalaciones anteriores: el interruptor antiguo.
+            _ if self.meta_get("approve_in_chat").as_deref() == Some("0") => "window",
+            _ => "quick",
+        }
+    }
+
+    pub fn set_send_mode(&self, mode: &str) -> Result<()> {
+        let mode = match mode {
+            "direct" | "quick" | "window" => mode,
+            _ => anyhow::bail!("modos disponibles: direct, quick, window"),
+        };
+        self.meta_set("send_mode", mode)
+    }
+
+    /// Freno del envío directo: como mucho 10 mensajes en 10 minutos y 40 en
+    /// una hora. Pasado el tope, los envíos vuelven a pedir aprobación.
+    pub fn direct_send_allowed(&self) -> bool {
+        let sent = |secs: i64| -> i64 {
+            self.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM outbox
+                     WHERE state IN ('approved', 'sending', 'sent') AND created_ts > strftime('%s', 'now') - ?1",
+                    [secs],
+                    |r| r.get(0),
+                )
+                .unwrap_or(i64::MAX)
+        };
+        sent(600) < 10 && sent(3600) < 40
+    }
+
     /// Como `flag`, pero con el valor que rige si el usuario nunca lo tocó.
     pub fn flag_or(&self, key: &str, default: bool) -> bool {
         match self.meta_get(key).as_deref() {

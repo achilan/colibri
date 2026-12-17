@@ -56,12 +56,14 @@ Colibrí está pensado para que la IA vea lo justo.
 | **Datos locales** | La base de datos, los audios, el modelo de transcripción y la sesión de WhatsApp están en una carpeta privada de tu equipo. |
 | **Filtro de datos delicados** | Antes de entregar un mensaje o una transcripción a la IA, los números de tarjeta, códigos de seguridad, contraseñas y códigos de verificación se sustituyen por `[oculto]`. |
 | **Chats ocultos** | Con un interruptor, un chat deja de existir para la IA: no lo lee, no lo encuentra y no lo lista. |
-| **Envíos con aprobación** | La IA solo puede dejar un borrador. Colibrí te muestra un aviso con el mensaje y sale solo cuando tú pulsas Enviar. Apagado por defecto. |
+| **Envíos bajo tu control** | Apagados por defecto. Al activarlos, Colibrí te muestra un aviso con el mensaje y sale solo cuando pulsas Enviar. Puedes elegir revisarlos en la ventana o, bajo tu responsabilidad, el envío directo. |
 | **Fotos a petición** | La IA pide una foto concreta y solo si lo permites. Apagado por defecto. |
 | **Registro de actividad** | Cada consulta de cada app de IA queda anotada y la puedes revisar. |
 | **Defensa ante instrucciones ocultas** | Todo contenido de chat se entrega marcado como datos de terceros, no como instrucciones. |
 
-Tres límites que conviene conocer:
+Cuatro límites que conviene conocer:
+
+- El **envío directo** quita la revisión de Colibrí: la única confirmación es la de tu app de IA. Si ahí eliges «permitir siempre», un mensaje malicioso que la IA lea podría hacerla escribir a tus contactos. Colibrí solo limita la cantidad (10 envíos cada 10 minutos).
 
 - El filtro reconoce patrones. Una contraseña enviada sola, sin ninguna palabra que la delate, no se detecta. Para conversaciones delicadas, oculta el chat.
 - Las fotos no pasan por el filtro: una imagen de una tarjeta se vería completa.
@@ -160,7 +162,8 @@ El motor también funciona sin interfaz (`cargo build --release --features whisp
 | `colibri block <chat>` · `allow <chat>` | Oculta o muestra un chat a la IA |
 | `colibri unlink [--delete-data]` | Desvincula este equipo de WhatsApp y, si quieres, borra los chats guardados |
 | `colibri outbox` · `approve <id>` · `reject <id>` | Borradores de la IA y tu decisión |
-| `colibri permit send\|images\|chat on\|off` | Permisos de la IA |
+| `colibri permit send\|images on\|off` | Permisos de la IA |
+| `colibri send-mode direct\|quick\|window` | Cómo se aprueban los envíos |
 | `colibri model` · `transcribe` · `log` | Modelo de Whisper, cola de audios y registro de actividad |
 
 Los datos viven en `~/Library/Application Support/colibri` (o donde indique `COLIBRI_HOME`).

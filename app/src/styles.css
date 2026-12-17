@@ -278,3 +278,10 @@ button:focus-visible, input:focus-visible { outline: 3px solid color-mix(in srgb
 .sheet-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 .btn.danger { background: var(--danger); color: #fff; font-weight: 600; }
 .btn.danger-soft { color: var(--danger); font-weight: 600; }
+
+.perm-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.perm-title { font-size: 13.5px; font-weight: 600; }
+.segmented { display: inline-flex; padding: 2px; border-radius: 8px; background: var(--fill-strong); }
+.segmented button { height: 24px; padding: 0 10px; border-radius: 6px; font-size: 12px; font-weight: 500; color: var(--secondary); }
+.segmented button.on { background: var(--sheet); color: var(--label); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18); }
+.hint.warn { color: var(--label); }

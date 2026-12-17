@@ -96,8 +96,10 @@ enum Command {
     Approve { id: i64 },
     /// Descarta un mensaje preparado.
     Reject { id: i64 },
+    /// Cómo se aprueban los envíos de la IA: direct (sin aviso), quick (aviso
+    /// del sistema) o window (en la ventana de Colibrí). Sin valor, lo muestra.
+    SendMode { mode: Option<String> },
     /// Permisos de la IA: `colibri permit send on`, `colibri permit images off`.
-    /// `chat` hace que la aprobación de envíos se pida en el chat de la IA.
     Permit { what: String, state: String },
     /// Conecta Colibrí a una app de IA (claude, cursor, lmstudio). Sin nombre, las lista.
     Connect {
@@ -305,12 +307,21 @@ fn main() -> Result<()> {
                 println!("No hay ningún borrador {id} esperando.");
             }
         }
+        Command::SendMode { mode } => {
+            if let Some(mode) = mode {
+                store.set_send_mode(&mode)?;
+            }
+            println!("Envíos de la IA: {}", match store.send_mode() {
+                "direct" => "directos, sin aviso de Colibrí",
+                "window" => "se aprueban en la ventana de Colibrí",
+                _ => "se aprueban con un aviso rápido",
+            });
+        }
         Command::Permit { what, state } => {
             let key = match what.as_str() {
                 "send" | "enviar" => "allow_send",
                 "images" | "fotos" => "allow_images",
-                "chat" => "approve_in_chat",
-                _ => bail!("permisos disponibles: send, images, chat"),
+                _ => bail!("permisos disponibles: send, images (para el modo de envío usa `colibri send-mode`)"),
             };
             let on = matches!(state.as_str(), "on" | "si" | "sí" | "1");
             store.set_flag(key, on)?;

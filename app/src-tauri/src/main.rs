@@ -57,7 +57,8 @@ struct Overview {
     data_dir: String,
     allow_send: bool,
     allow_images: bool,
-    approve_in_chat: bool,
+    /// direct | quick | window
+    send_mode: &'static str,
     pending_drafts: i64,
     /// Nombres de las apps de IA que ya están conectadas.
     connected_apps: Vec<&'static str>,
@@ -122,7 +123,7 @@ fn overview(app: State<'_, App>) -> Result<Overview, String> {
         data_dir: app.paths.root.display().to_string(),
         allow_send: store.flag("allow_send"),
         allow_images: store.flag("allow_images"),
-        approve_in_chat: store.flag_or("approve_in_chat", true),
+        send_mode: store.send_mode(),
         pending_drafts: store.outbox_pending(),
         connected_apps: connect::apps().into_iter().filter(|a| a.connected).map(|a| a.name).collect(),
         update: app.update.lock().unwrap().clone(),
@@ -211,7 +212,6 @@ fn set_permission(app: State<'_, App>, what: String, on: bool) -> Result<(), Str
     let key = match what.as_str() {
         "send" => "allow_send",
         "images" => "allow_images",
-        "chat" => "approve_in_chat",
         _ => return Err("permiso desconocido".into()),
     };
     app.store.lock().unwrap().set_flag(key, on).map_err(err)
@@ -332,6 +332,12 @@ async fn run_update(handle: tauri::AppHandle) {
 async fn install_update(handle: tauri::AppHandle) -> Result<(), String> {
     run_update(handle).await;
     Ok(())
+}
+
+/// Cómo se aprueban los envíos: "direct", "quick" o "window".
+#[tauri::command(async)]
+fn set_send_mode(app: State<'_, App>, mode: String) -> Result<(), String> {
+    app.store.lock().unwrap().set_send_mode(&mode).map_err(err)
 }
 
 /// Apps de IA que Colibrí puede conectar con un clic.
@@ -575,18 +581,28 @@ fn main() {
                     let mut seen = std::collections::HashSet::new();
                     loop {
                         std::thread::sleep(std::time::Duration::from_secs(1));
-                        let (drafts, quick) = {
+                        let (drafts, mode) = {
                             let app = h.state::<App>();
                             let store = app.store.lock().unwrap();
-                            (store.outbox_list(true, 10).unwrap_or_default(), store.flag_or("approve_in_chat", true))
+                            (store.outbox_list(true, 10).unwrap_or_default(), store.send_mode())
                         };
                         for draft in drafts {
                             if !seen.insert(draft.id) {
                                 continue;
                             }
                             let _ = h.emit("colibri", WaEvent::Changed);
+                            // Envío directo: un borrador creado por un servidor
+                            // antiguo se aprueba solo, dentro del tope de seguridad.
+                            if mode == "direct" {
+                                let app = h.state::<App>();
+                                let store = app.store.lock().unwrap();
+                                if store.direct_send_allowed() {
+                                    let _ = store.outbox_decide(draft.id, true);
+                                    continue;
+                                }
+                            }
                             // Los mensajes largos se revisan enteros en la ventana.
-                            if !quick || draft.text.chars().count() > 600 {
+                            if mode == "window" || draft.text.chars().count() > 600 {
                                 show_main(&h);
                                 continue;
                             }
@@ -666,6 +682,7 @@ fn main() {
             drafts,
             decide_draft,
             set_permission,
+            set_send_mode,
             install_update,
             unlink_whatsapp,
             ai_apps,
