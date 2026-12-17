@@ -198,9 +198,16 @@ pub struct Stats {
     pub last_ts: Option<i64>,
 }
 
+// Nombre que se muestra de un chat, por orden de confianza: el de la agenda
+// del usuario, el nombre propio del chat (grupos), el que la otra persona se
+// puso y, si no hay ninguno, su número. WhatsApp a veces entrega como "nombre"
+// un número enmascarado (+593•••••58): eso nunca gana a un nombre real.
 const MSG_SELECT: &str = "
 SELECT m.pk, m.chat_jid,
-       COALESCE(NULLIF(ch.name, ''), NULLIF(cc.name, ''), NULLIF(cc.push_name, ''), ch.jid),
+       COALESCE(NULLIF(cc.name, ''),
+                CASE WHEN ch.name GLOB '+*' OR ch.name GLOB '[0-9]*' THEN NULL ELSE NULLIF(ch.name, '') END,
+                NULLIF(cc.push_name, ''),
+                CASE WHEN ch.jid LIKE '%@s.whatsapp.net' THEN ch.jid ELSE COALESCE(NULLIF(ch.name, ''), ch.jid) END),
        ch.is_group,
        COALESCE(NULLIF(c.name, ''), NULLIF(m.sender_name, ''), NULLIF(c.push_name, ''), m.sender_jid, ''),
        m.from_me, m.ts, m.kind, m.text, md.duration_s, md.state, t.text
@@ -214,7 +221,10 @@ WHERE ch.allowed = 1";
 
 const CHAT_SELECT: &str = "
 SELECT ch.jid,
-       COALESCE(NULLIF(ch.name, ''), NULLIF(cc.name, ''), NULLIF(cc.push_name, ''), ch.jid) AS shown,
+       COALESCE(NULLIF(cc.name, ''),
+                CASE WHEN ch.name GLOB '+*' OR ch.name GLOB '[0-9]*' THEN NULL ELSE NULLIF(ch.name, '') END,
+                NULLIF(cc.push_name, ''),
+                CASE WHEN ch.jid LIKE '%@s.whatsapp.net' THEN ch.jid ELSE COALESCE(NULLIF(ch.name, ''), ch.jid) END) AS shown,
        ch.is_group, ch.last_ts, ch.unread, ch.allowed,
        (SELECT COUNT(*) FROM messages m WHERE m.chat_jid = ch.jid)
 FROM chats ch
@@ -768,7 +778,10 @@ impl Store {
         let filter = if only_drafts { "WHERE o.state = 'draft'" } else { "" };
         let sql = format!(
             "SELECT o.id, o.chat_jid,
-                    COALESCE(NULLIF(ch.name, ''), NULLIF(cc.name, ''), NULLIF(cc.push_name, ''), o.chat_jid),
+                    COALESCE(NULLIF(cc.name, ''),
+                CASE WHEN ch.name GLOB '+*' OR ch.name GLOB '[0-9]*' THEN NULL ELSE NULLIF(ch.name, '') END,
+                NULLIF(cc.push_name, ''),
+                CASE WHEN o.chat_jid LIKE '%@s.whatsapp.net' THEN o.chat_jid ELSE COALESCE(NULLIF(ch.name, ''), o.chat_jid) END),
                     o.text, COALESCE(o.client, ''), o.state, o.created_ts, o.error
              FROM outbox o
              LEFT JOIN chats ch ON ch.jid = o.chat_jid
@@ -957,5 +970,46 @@ impl Store {
             first_ts,
             last_ts,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store(name: &str) -> Store {
+        let dir = std::env::temp_dir().join(format!("colibri-store-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Store::open(&dir.join("t.db")).unwrap()
+    }
+
+    fn shown(store: &Store, jid: &str) -> String {
+        store.list_chats(None, false, true, 50).unwrap().into_iter().find(|c| c.jid == jid).unwrap().name
+    }
+
+    #[test]
+    fn un_numero_enmascarado_nunca_gana_a_un_nombre() {
+        let store = temp_store("nombres");
+        let masked = "+593\u{2219}\u{2219}\u{2219}58";
+        // En la agenda: gana la agenda.
+        store.upsert_chat("593900000001@s.whatsapp.net", Some(masked), false, None, "whatsapp").unwrap();
+        store.upsert_contact("593900000001@s.whatsapp.net", Some("Ana Agenda"), Some("anita")).unwrap();
+        assert_eq!(shown(&store, "593900000001@s.whatsapp.net"), "Ana Agenda");
+        // Sin agenda: el nombre que se puso la persona.
+        store.upsert_chat("593900000002@s.whatsapp.net", Some(masked), false, None, "whatsapp").unwrap();
+        store.upsert_contact("593900000002@s.whatsapp.net", None, Some("Beto")).unwrap();
+        assert_eq!(shown(&store, "593900000002@s.whatsapp.net"), "Beto");
+        // Sin ningún nombre: el número completo, no el enmascarado.
+        store.upsert_chat("593900000003@s.whatsapp.net", Some(masked), false, None, "whatsapp").unwrap();
+        assert_eq!(shown(&store, "593900000003@s.whatsapp.net"), "+593900000003");
+        // Identificador oculto y sin nombre: lo único que hay es el enmascarado.
+        store.upsert_chat("12345@lid", Some(masked), false, None, "whatsapp").unwrap();
+        assert_eq!(shown(&store, "12345@lid"), masked);
+        // Los grupos conservan su nombre, aunque empiece por un dígito.
+        store.upsert_chat("1203630@g.us", Some("Familia"), true, None, "whatsapp").unwrap();
+        assert_eq!(shown(&store, "1203630@g.us"), "Familia");
+        // Buscar por el nombre de la agenda encuentra el chat.
+        assert_eq!(store.find_chats("ana agenda", true).unwrap().len(), 1);
     }
 }
