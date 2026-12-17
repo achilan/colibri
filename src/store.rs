@@ -742,6 +742,15 @@ impl Store {
         self.meta_get(key).as_deref() == Some("1")
     }
 
+    /// Como `flag`, pero con el valor que rige si el usuario nunca lo tocó.
+    pub fn flag_or(&self, key: &str, default: bool) -> bool {
+        match self.meta_get(key).as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => default,
+        }
+    }
+
     pub fn set_flag(&self, key: &str, on: bool) -> Result<()> {
         self.meta_set(key, if on { "1" } else { "0" })
     }

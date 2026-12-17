@@ -21,6 +21,30 @@ use anyhow::Result;
 use paths::Paths;
 use store::Store;
 
+/// Si la app de escritorio no está en marcha, la abre en segundo plano (sin
+/// ventana). La llama el servidor MCP cuando hay un mensaje que aprobar y
+/// enviar: la conexión con WhatsApp vive en la app.
+pub fn ensure_app_running(store: &Store) {
+    let beat = store.meta_get("daemon_heartbeat").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    if timefmt::now() - beat < 90 {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    // Solo sabemos dónde está la app si este proceso es la propia app.
+    if !exe.file_name().and_then(|f| f.to_str()).is_some_and(|f| f.starts_with("colibri-app")) {
+        return;
+    }
+    let bundle = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(|p| p.to_path_buf());
+    let _ = match bundle {
+        Some(b) if cfg!(target_os = "macos") => std::process::Command::new("open")
+            .args(["-g", "-j"])
+            .arg(b)
+            .args(["--args", "--background"])
+            .spawn(),
+        _ => std::process::Command::new(exe).arg("--background").spawn(),
+    };
+}
+
 /// Termina el proceso al instante, sin ejecutar los destructores globales.
 ///
 /// whisper.cpp (Metal) aborta en su destructor global si el modelo sigue

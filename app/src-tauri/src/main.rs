@@ -122,7 +122,7 @@ fn overview(app: State<'_, App>) -> Result<Overview, String> {
         data_dir: app.paths.root.display().to_string(),
         allow_send: store.flag("allow_send"),
         allow_images: store.flag("allow_images"),
-        approve_in_chat: store.flag("approve_in_chat"),
+        approve_in_chat: store.flag_or("approve_in_chat", true),
         pending_drafts: store.outbox_pending(),
         connected_apps: connect::apps().into_iter().filter(|a| a.connected).map(|a| a.name).collect(),
         update: app.update.lock().unwrap().clone(),
@@ -236,6 +236,50 @@ async fn check_update(handle: &tauri::AppHandle) -> Option<tauri_plugin_updater:
             log::info!("no pude comprobar actualizaciones: {e}");
             None
         }
+    }
+}
+
+/// Pregunta con un aviso del sistema si se envía un mensaje preparado por la
+/// IA, sin abrir la ventana de Colibrí. `None` = no decidió (revisarlo en la app).
+fn quick_confirm(handle: &tauri::AppHandle, draft: &Draft) -> Option<bool> {
+    let who = if draft.client.is_empty() { "Tu IA" } else { draft.client.as_str() };
+    let body = format!("{who} preparó este mensaje de WhatsApp para {}:\n\n{}", draft.chat_name, draft.text);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = handle;
+        // Texto como literal de AppleScript: se escapan barra y comillas, nada más.
+        let lit = body.replace('\\', "\\\\").replace('"', "\\\"").replace('\r', "").replace('\n', "\\n");
+        let icon = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.ancestors().find(|p| p.extension().is_some_and(|x| x == "app")).map(|p| p.join("Contents/Resources/icon.icns")))
+            .filter(|p| p.exists())
+            .map(|p| format!(" with icon POSIX file \"{}\"", p.display().to_string().replace('\\', "\\\\").replace('"', "\\\"")))
+            .unwrap_or_default();
+        // Sin botón por defecto: pulsar Intro sin querer no envía nada.
+        let script = format!(
+            "display dialog \"{lit}\" with title \"Colibrí\" buttons {{\"Abrir Colibrí\", \"Descartar\", \"Enviar\"}} cancel button \"Descartar\"{icon} giving up after 240"
+        );
+        let out = std::process::Command::new("osascript").arg("-e").arg(script).output().ok()?;
+        let answer = String::from_utf8_lossy(&out.stdout).to_string();
+        if !out.status.success() {
+            return Some(false); // "Descartar" es el botón de cancelar
+        }
+        if answer.contains("gave up:true") || answer.contains("Abrir Colibrí") {
+            return None;
+        }
+        Some(answer.contains("button returned:Enviar"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+        Some(
+            handle
+                .dialog()
+                .message(body)
+                .title("Colibrí")
+                .buttons(MessageDialogButtons::OkCancelCustom("Enviar".into(), "Descartar".into()))
+                .blocking_show(),
+        )
     }
 }
 
@@ -528,15 +572,35 @@ fn main() {
             {
                 let h = handle.clone();
                 std::thread::spawn(move || {
-                    let mut last = 0;
+                    let mut seen = std::collections::HashSet::new();
                     loop {
-                        std::thread::sleep(std::time::Duration::from_secs(2));
-                        let pending = h.state::<App>().store.lock().unwrap().outbox_pending();
-                        if pending > last {
-                            show_main(&h);
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        let (drafts, quick) = {
+                            let app = h.state::<App>();
+                            let store = app.store.lock().unwrap();
+                            (store.outbox_list(true, 10).unwrap_or_default(), store.flag_or("approve_in_chat", true))
+                        };
+                        for draft in drafts {
+                            if !seen.insert(draft.id) {
+                                continue;
+                            }
                             let _ = h.emit("colibri", WaEvent::Changed);
+                            // Los mensajes largos se revisan enteros en la ventana.
+                            if !quick || draft.text.chars().count() > 600 {
+                                show_main(&h);
+                                continue;
+                            }
+                            let h2 = h.clone();
+                            std::thread::spawn(move || {
+                                match quick_confirm(&h2, &draft) {
+                                    Some(approve) => {
+                                        let _ = h2.state::<App>().store.lock().unwrap().outbox_decide(draft.id, approve);
+                                    }
+                                    None => show_main(&h2),
+                                }
+                                let _ = h2.emit("colibri", WaEvent::Changed);
+                            });
                         }
-                        last = pending;
                     }
                 });
             }
@@ -580,6 +644,10 @@ fn main() {
                     std::thread::sleep(std::time::Duration::from_secs(secs));
                     h.exit(0);
                 });
+            }
+            // Abierta por el servidor MCP para enviar un mensaje: sin ventana.
+            if std::env::args().any(|a| a == "--background") {
+                hide_main(&handle);
             }
             if was_linked {
                 start_engine(&handle);

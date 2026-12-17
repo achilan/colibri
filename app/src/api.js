@@ -64,7 +64,7 @@ const demoMsgs = {
   ],
 };
 
-const demoPerms = { send: true, images: false };
+const demoPerms = { send: true, images: false, chat: true };
 let demoDrafts = demoState === "borrador"
   ? [{ id: 7, chat_jid: "a", chat_name: "Andrea Paz", text: "Hola Andrea, confirmo: nos vemos mañana a las 10 en el consultorio. Llevo los papeles.", client: "Claude", state: "draft", created_ts: now - 20, error: null }]
   : [];

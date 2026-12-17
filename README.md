@@ -56,7 +56,7 @@ Colibrí está pensado para que la IA vea lo justo.
 | **Datos locales** | La base de datos, los audios, el modelo de transcripción y la sesión de WhatsApp están en una carpeta privada de tu equipo. |
 | **Filtro de datos delicados** | Antes de entregar un mensaje o una transcripción a la IA, los números de tarjeta, códigos de seguridad, contraseñas y códigos de verificación se sustituyen por `[oculto]`. |
 | **Chats ocultos** | Con un interruptor, un chat deja de existir para la IA: no lo lee, no lo encuentra y no lo lista. |
-| **Envíos con aprobación** | La IA solo puede dejar un borrador. El mensaje sale cuando tú pulsas Enviar. Apagado por defecto. |
+| **Envíos con aprobación** | La IA solo puede dejar un borrador. Colibrí te muestra un aviso con el mensaje y sale solo cuando tú pulsas Enviar. Apagado por defecto. |
 | **Fotos a petición** | La IA pide una foto concreta y solo si lo permites. Apagado por defecto. |
 | **Registro de actividad** | Cada consulta de cada app de IA queda anotada y la puedes revisar. |
 | **Defensa ante instrucciones ocultas** | Todo contenido de chat se entrega marcado como datos de terceros, no como instrucciones. |
@@ -175,7 +175,8 @@ Colibrí es joven. Esto es lo que está probado y lo que no:
 | Mac con Intel | Sin compilar ni probar |
 | Windows | El código es el mismo, pero aún no se ha compilado ni probado |
 | Fotos por MCP | Implementado; falta probarlo con fotos reales |
-| Confirmación de envío dentro del chat de la IA | Probada con un cliente de pruebas; depende de que tu app de IA admita *elicitation* |
+| Aprobar envíos con un aviso del sistema | Probado en macOS; en Windows usa un diálogo nativo aún sin probar |
+| Confirmación de envío dentro del chat de la IA | Solo si tu app de IA admite *elicitation*; Claude hoy no la declara y se usa el aviso |
 
 Límites conocidos:
 

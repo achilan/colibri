@@ -337,8 +337,8 @@ function ConnectSheet({ ov, onClose, onDownload, onPermission, onApps }) {
         </div>
         {ov.allow_send && (
           <div className="perm">
-            <Switch checked={ov.approve_in_chat} onChange={(v) => onPermission("chat", v)} label="Aprobar desde el chat de la IA" />
-            <p className="hint">Si tu app de IA sabe preguntar, la confirmación aparece en el mismo chat donde pediste el mensaje. Si no, el mensaje espera aquí como siempre.</p>
+            <Switch checked={ov.approve_in_chat} onChange={(v) => onPermission("chat", v)} label="Aprobar con un aviso rápido" />
+            <p className="hint">Al preparar la IA un mensaje, aparece un aviso con Enviar o Descartar sobre lo que estés haciendo, sin abrir Colibrí. Apagado: el mensaje espera en esta ventana.</p>
           </div>
         )}
         <div className="perm">
@@ -522,13 +522,13 @@ export default function App() {
 
   const say = (text) => { setToast(text); setTimeout(() => setToast(null), 4200); };
 
-  // Un borrador nuevo abre solo la hoja de revisión.
+  // Sin aviso rápido, un borrador nuevo abre solo la hoja de revisión.
   const seenDrafts = useRef(0);
   useEffect(() => {
     const n = ov?.pending_drafts ?? 0;
-    if (n > seenDrafts.current) setSheet("drafts");
+    if (n > seenDrafts.current && !ov?.approve_in_chat) setSheet("drafts");
     seenDrafts.current = n;
-  }, [ov?.pending_drafts]);
+  }, [ov?.pending_drafts, ov?.approve_in_chat]);
 
   const importChat = async () => {
     const file = await pickChatFile();

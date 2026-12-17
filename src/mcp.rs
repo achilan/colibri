@@ -395,7 +395,7 @@ impl Colibri {
 
     #[tool(
         name = "send_message",
-        description = "Prepara un mensaje de WhatsApp para un contacto o grupo. NO lo envía: queda como borrador hasta que el usuario lo revise y pulse Enviar en la app Colibrí. Úsalo solo cuando el usuario te pida escribirle a alguien."
+        description = "Prepara un mensaje de WhatsApp para un contacto o grupo. Nunca se envía sin que el usuario lo apruebe: Colibrí le muestra el mensaje y él decide. La respuesta dice si se envió, se descartó o sigue esperando. Úsalo solo cuando el usuario te pida escribirle a alguien."
     )]
     async fn send_message(&self, Parameters(p): Parameters<SendParams>, ctx: RequestContext<RoleServer>) -> CallToolResult {
         let client = client_name(&ctx);
@@ -419,7 +419,7 @@ impl Colibri {
                 return Err("Hay demasiados mensajes esperando aprobación. Pide al usuario que los revise en Colibrí.".into());
             }
             store.log_access(&client, "send_message", Some(&chat.jid), 1);
-            Ok((chat, text.to_string(), store.flag("approve_in_chat")))
+            Ok((chat, text.to_string(), store.flag_or("approve_in_chat", true)))
         })();
         let (chat, text, in_chat) = match prepared {
             Ok(v) => v,
@@ -465,13 +465,33 @@ impl Colibri {
             }
         }
 
-        match self.store.lock().unwrap().outbox_add(&chat.jid, &text, &client) {
-            Ok(id) => ok(format!(
-                "Borrador {id} preparado para {}. Todavía NO se ha enviado: el usuario debe aprobarlo en la app Colibrí. Pídele que lo revise ahí.",
-                chat.name
-            )),
-            Err(e) => fail(e.to_string()),
+        let id = match self.store.lock().unwrap().outbox_add(&chat.jid, &text, &client) {
+            Ok(id) => id,
+            Err(e) => return fail(e.to_string()),
+        };
+        if in_chat {
+            // Colibrí muestra un aviso del sistema con Enviar o Descartar, sin
+            // abrir su ventana. Esperamos aquí la decisión para darle a la IA
+            // el resultado final en la misma respuesta.
+            crate::ensure_app_running(&self.store.lock().unwrap());
+            for _ in 0..100 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                match self.store.lock().unwrap().outbox_state(id) {
+                    Some((s, _)) if s == "sent" => return ok(format!("Mensaje enviado a {}.", chat.name)),
+                    Some((s, _)) if s == "rejected" => {
+                        return ok("El usuario descartó el mensaje. No se envió nada.");
+                    }
+                    Some((s, e)) if s == "failed" => {
+                        return fail(format!("No se pudo enviar: {}", e.unwrap_or_default()));
+                    }
+                    _ => {}
+                }
+            }
         }
+        ok(format!(
+            "Borrador {id} preparado para {}. Todavía NO se ha enviado: está esperando a que el usuario lo apruebe en Colibrí. Puedes consultar outbox_status más tarde.",
+            chat.name
+        ))
     }
 
     #[tool(

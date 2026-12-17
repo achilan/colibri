@@ -1,6 +1,6 @@
 [package]
 name = "colibri-app"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 authors = ["Anthony Chilán"]
 description = "Colibrí: app de escritorio"

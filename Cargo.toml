@@ -1,6 +1,6 @@
 [package]
 name = "colibri"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 authors = ["Anthony Chilán"]
 repository = "https://github.com/achilan/colibri"
