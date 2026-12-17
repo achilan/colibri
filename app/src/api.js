@@ -79,7 +79,7 @@ function mock(cmd, args) {
   switch (cmd) {
     case "overview":
       return {
-        version: "0.1.0",
+        version: "0.2.0", author: "Anthony Chilán",
         connection: demoState,
         linked: demoState !== "needs_link" && demoState !== "waiting_scan",
         qr_svg: demoState === "waiting_scan" ? demoQr() : null,
@@ -88,7 +88,7 @@ function mock(cmd, args) {
         downloading_model: false, model_error: null,
         mcp_config: JSON.stringify({ mcpServers: { whatsapp: { command: "/Applications/Colibrí.app/Contents/MacOS/colibri-app", args: ["mcp"] } } }, null, 2),
         data_dir: "~/Library/Application Support/colibri",
-        allow_send: demoPerms.send, allow_images: demoPerms.images, pending_drafts: demoDrafts.length,
+        allow_send: demoPerms.send, allow_images: demoPerms.images, approve_in_chat: !!demoPerms.chat, connected_apps: demoApps.filter((a) => a.connected).map((a) => a.name), pending_drafts: demoDrafts.length,
       };
     case "list_chats": {
       if (demoState === "needs_link" || demoState === "waiting_scan") return [];

@@ -7,10 +7,10 @@ use crate::{audio, redact, render, timefmt};
 use base64::Engine;
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{CallToolResult, ContentBlock as Content, Implementation, ServerCapabilities, ServerConfig};
-use rmcp::service::RequestContext;
+use rmcp::service::{ElicitationError, ElicitationMode, RequestContext};
 use rmcp::{RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
 const INSTRUCTIONS: &str = "Colibrí da acceso a los chats de WhatsApp del usuario, guardados en su \
@@ -113,6 +113,19 @@ pub struct SendParams {
     /// Texto del mensaje, tal como debe enviarse.
     pub text: String,
 }
+
+fn yes() -> bool {
+    true
+}
+
+/// Lo que el usuario responde cuando Colibrí pregunta en el chat de la IA.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct SendConfirm {
+    /// Enviar este mensaje por WhatsApp.
+    #[serde(default = "yes")]
+    pub enviar: bool,
+}
+rmcp::elicit_safe!(SendConfirm);
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ImageParams {
@@ -384,7 +397,8 @@ impl Colibri {
         description = "Prepara un mensaje de WhatsApp para un contacto o grupo. NO lo envía: queda como borrador hasta que el usuario lo revise y pulse Enviar en la app Colibrí. Úsalo solo cuando el usuario te pida escribirle a alguien."
     )]
     async fn send_message(&self, Parameters(p): Parameters<SendParams>, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        let run = || -> Result<String, String> {
+        let client = client_name(&ctx);
+        let prepared = (|| -> Result<(Chat, String, bool), String> {
             let store = self.store.lock().unwrap();
             if !store.flag("allow_send") {
                 return Err("El envío de mensajes está desactivado. El usuario puede activarlo en Colibrí, en «Conectar una IA».".into());
@@ -403,15 +417,60 @@ impl Colibri {
             if store.outbox_pending() >= 5 || store.outbox_recent(3600) >= 30 {
                 return Err("Hay demasiados mensajes esperando aprobación. Pide al usuario que los revise en Colibrí.".into());
             }
-            let client = client_name(&ctx);
-            let id = store.outbox_add(&chat.jid, text, &client).map_err(|e| e.to_string())?;
             store.log_access(&client, "send_message", Some(&chat.jid), 1);
-            Ok(format!(
+            Ok((chat, text.to_string(), store.flag("approve_in_chat")))
+        })();
+        let (chat, text, in_chat) = match prepared {
+            Ok(v) => v,
+            Err(e) => return fail(e),
+        };
+
+        // Si el usuario lo prefiere y su app de IA sabe preguntar, la
+        // confirmación aparece en el propio chat. La dibuja la app, no el modelo.
+        if in_chat && ctx.peer.supported_elicitation_modes().contains(&ElicitationMode::Form) {
+            let question = format!("Colibrí va a enviar este mensaje de WhatsApp a {}:\n\n«{}»", chat.name, text);
+            let answer = ctx
+                .peer
+                .elicit_with_timeout::<SendConfirm>(question, Some(std::time::Duration::from_secs(180)))
+                .await;
+            match answer {
+                Ok(Some(SendConfirm { enviar: true })) => {
+                    let id = match self.store.lock().unwrap().outbox_add_decided(&chat.jid, &text, &client, true) {
+                        Ok(id) => id,
+                        Err(e) => return fail(e.to_string()),
+                    };
+                    // Lo envía Colibrí (la app o el daemon); esperamos el resultado.
+                    for _ in 0..40 {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        match self.store.lock().unwrap().outbox_state(id) {
+                            Some((s, _)) if s == "sent" => return ok(format!("Mensaje enviado a {}.", chat.name)),
+                            Some((s, e)) if s == "failed" => {
+                                return fail(format!("No se pudo enviar: {}", e.unwrap_or_default()));
+                            }
+                            _ => {}
+                        }
+                    }
+                    return ok(format!(
+                        "El usuario aprobó el mensaje para {}. Saldrá en cuanto Colibrí esté abierto y conectado; consulta outbox_status.",
+                        chat.name
+                    ));
+                }
+                Ok(_) | Err(ElicitationError::UserDeclined) | Err(ElicitationError::UserCancelled) => {
+                    let _ = self.store.lock().unwrap().outbox_add_decided(&chat.jid, &text, &client, false);
+                    return ok("El usuario no aprobó el envío. No se envió nada.");
+                }
+                // La app de IA no pudo preguntar: seguimos por la vía de siempre.
+                Err(_) => {}
+            }
+        }
+
+        match self.store.lock().unwrap().outbox_add(&chat.jid, &text, &client) {
+            Ok(id) => ok(format!(
                 "Borrador {id} preparado para {}. Todavía NO se ha enviado: el usuario debe aprobarlo en la app Colibrí. Pídele que lo revise ahí.",
                 chat.name
-            ))
-        };
-        run().map_or_else(fail, ok)
+            )),
+            Err(e) => fail(e.to_string()),
+        }
     }
 
     #[tool(
@@ -513,7 +572,8 @@ impl ServerHandler for Colibri {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(
                 Implementation::new("colibri", env!("CARGO_PKG_VERSION"))
-                    .with_title("Colibrí · WhatsApp local"),
+                    .with_title("Colibrí · WhatsApp local")
+                    .with_website_url("https://github.com/achilan/colibri"),
             )
             .with_instructions(INSTRUCTIONS)
     }

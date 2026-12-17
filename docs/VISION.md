@@ -1,5 +1,7 @@
 # Colibrí — tu WhatsApp, legible para cualquier IA, sin salir de tu máquina
 
+> **Documento de visión inicial.** Recoge la idea con la que empezó el proyecto. La implementación real se simplificó (un solo paquete en vez de varios crates, Opus decodificado en Rust puro) y creció (envíos con aprobación, filtro de datos delicados). El estado actual está en el [README](../README.md).
+
 > En los Andes el colibrí es el mensajero: pequeño, veloz y silencioso. Este lleva tus mensajes hasta tu IA sin que salgan de casa.
 
 ## 1. Visión

@@ -31,14 +31,56 @@ pub fn ffmpeg_available() -> bool {
         .unwrap_or(false)
 }
 
-/// Cualquier audio (Opus, AAC, MP3…) a PCM mono de 16 kHz, lo que pide Whisper.
+/// Notas de voz de WhatsApp (Ogg/Opus): se decodifican aquí mismo, en Rust,
+/// sin depender de ningún programa instalado.
+fn decode_opus16k(path: &Path) -> Result<Vec<f32>> {
+    use opus_pure::{MAX_PACKET_SAMPLES, OggOpusReader, Trim};
+    let file = std::fs::File::open(path)?;
+    let mut reader = OggOpusReader::new(std::io::BufReader::new(file)).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let channels = (reader.head().channel_count as usize).max(1);
+    let mut decoder = reader.head().decoder(16_000).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut trim = Trim::new(reader.head(), 16_000, channels).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut block = vec![0.0f32; MAX_PACKET_SAMPLES * channels];
+    let mut pcm = Vec::new();
+    for packet in reader.packets() {
+        let packet = packet.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let n = decoder
+            .decode(&packet.data, MAX_PACKET_SAMPLES, &mut block)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        pcm.extend_from_slice(trim.keep(&packet, &block[..n * channels]));
+    }
+    if channels == 1 {
+        return Ok(pcm);
+    }
+    // Varias pistas: promedio a mono.
+    Ok(pcm.chunks_exact(channels).map(|c| c.iter().sum::<f32>() / channels as f32).collect())
+}
+
+fn is_ogg(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"OggS"
+}
+
+/// Audio a PCM mono de 16 kHz, lo que pide Whisper. Opus se decodifica en la
+/// propia app; para otros formatos (AAC, MP3…) se recurre a ffmpeg si existe.
 pub fn decode_pcm16k(path: &Path) -> Result<Vec<f32>> {
+    if is_ogg(path) {
+        match decode_opus16k(path) {
+            Ok(pcm) => return Ok(pcm),
+            Err(e) => log::debug!("decodificador interno: {e:#}; pruebo con ffmpeg"),
+        }
+    }
+    decode_with_ffmpeg(path)
+}
+
+fn decode_with_ffmpeg(path: &Path) -> Result<Vec<f32>> {
     let out = std::process::Command::new("ffmpeg")
         .args(["-nostdin", "-v", "error", "-i"])
         .arg(path)
         .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"])
         .output()
-        .context("no pude ejecutar ffmpeg (¿está instalado?)")?;
+        .context("este audio no es Opus y hace falta ffmpeg para abrirlo")?;
     if !out.status.success() {
         bail!("ffmpeg falló: {}", String::from_utf8_lossy(&out.stderr).trim());
     }

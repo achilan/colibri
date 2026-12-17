@@ -744,6 +744,26 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Registra un mensaje ya decidido en el chat de la IA: aprobado (se
+    /// enviará) o descartado (queda solo como constancia).
+    pub fn outbox_add_decided(&self, chat_jid: &str, text: &str, client: &str, approved: bool) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO outbox (chat_jid, text, client, state, created_ts, decided_ts)
+             VALUES (?1, ?2, ?3, ?4, strftime('%s', 'now'), strftime('%s', 'now'))",
+            params![chat_jid, text, client, if approved { "approved" } else { "rejected" }],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// (estado, error) de un mensaje de la bandeja.
+    pub fn outbox_state(&self, id: i64) -> Option<(String, Option<String>)> {
+        self.conn
+            .query_row("SELECT state, error FROM outbox WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
     pub fn outbox_list(&self, only_drafts: bool, limit: i64) -> Result<Vec<Draft>> {
         let filter = if only_drafts { "WHERE o.state = 'draft'" } else { "" };
         let sql = format!(

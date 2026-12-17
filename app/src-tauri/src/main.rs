@@ -25,11 +25,16 @@ struct App {
     qr_svg: Mutex<Option<String>>,
     downloading_model: AtomicBool,
     model_error: Mutex<Option<String>>,
+    /// Pide al motor que cierre la conexión con WhatsApp en orden.
+    shutdown: Arc<tokio::sync::Notify>,
+    /// El motor avisa por aquí cuando ha terminado de cerrar.
+    engine_done: (std::sync::mpsc::Sender<()>, Mutex<std::sync::mpsc::Receiver<()>>),
 }
 
 #[derive(Serialize)]
 struct Overview {
     version: &'static str,
+    author: &'static str,
     /// needs_link | waiting_scan | connecting | connected | offline
     connection: &'static str,
     linked: bool,
@@ -45,7 +50,10 @@ struct Overview {
     data_dir: String,
     allow_send: bool,
     allow_images: bool,
+    approve_in_chat: bool,
     pending_drafts: i64,
+    /// Nombres de las apps de IA que ya están conectadas.
+    connected_apps: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -83,6 +91,7 @@ fn overview(app: State<'_, App>) -> Result<Overview, String> {
     .map_err(err)?;
     Ok(Overview {
         version: env!("CARGO_PKG_VERSION"),
+        author: env!("CARGO_PKG_AUTHORS"),
         connection: *app.connection.lock().unwrap(),
         linked: linked(&store),
         qr_svg: app.qr_svg.lock().unwrap().clone(),
@@ -97,7 +106,9 @@ fn overview(app: State<'_, App>) -> Result<Overview, String> {
         data_dir: app.paths.root.display().to_string(),
         allow_send: store.flag("allow_send"),
         allow_images: store.flag("allow_images"),
+        approve_in_chat: store.flag("approve_in_chat"),
         pending_drafts: store.outbox_pending(),
+        connected_apps: connect::apps().into_iter().filter(|a| a.connected).map(|a| a.name).collect(),
     })
 }
 
@@ -181,6 +192,7 @@ fn set_permission(app: State<'_, App>, what: String, on: bool) -> Result<(), Str
     let key = match what.as_str() {
         "send" => "allow_send",
         "images" => "allow_images",
+        "chat" => "approve_in_chat",
         _ => return Err("permiso desconocido".into()),
     };
     app.store.lock().unwrap().set_flag(key, on).map_err(err)
@@ -245,7 +257,8 @@ fn start_engine(handle: &tauri::AppHandle) {
             // El motor usa su propia conexión a la base.
             let store = Arc::new(Mutex::new(Store::open(&paths.db()).map_err(err)?));
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(err)?;
-            rt.block_on(wa::run(paths, store, 30, false, notify, std::future::pending::<()>()))
+            let stop = handle.state::<App>().shutdown.clone();
+            rt.block_on(wa::run(paths, store, 30, false, notify, async move { stop.notified().await }))
                 .map_err(|e| format!("{e:#}"))
         })();
         if let Err(e) = result {
@@ -254,6 +267,7 @@ fn start_engine(handle: &tauri::AppHandle) {
         let app = handle.state::<App>();
         app.engine_running.store(false, Ordering::Relaxed);
         *app.connection.lock().unwrap() = "offline";
+        let _ = app.engine_done.0.send(());
         let _ = handle.emit("colibri", WaEvent::Disconnected);
     });
 }
@@ -279,9 +293,19 @@ fn hide_main(app: &tauri::AppHandle) {
 }
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    let about = MenuItem::with_id(
+        app,
+        "about",
+        concat!("Colibrí ", env!("CARGO_PKG_VERSION"), " · por Anthony Chilán"),
+        false,
+        None::<&str>,
+    )?;
     let open = MenuItem::with_id(app, "open", "Abrir Colibrí", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Salir de Colibrí", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &quit])?;
+    let menu = Menu::with_items(
+        app,
+        &[&about, &PredefinedMenuItem::separator(app)?, &open, &PredefinedMenuItem::separator(app)?, &quit],
+    )?;
     let mut tray = TrayIconBuilder::with_id("colibri")
         .tooltip("Colibrí sigue sincronizando tus chats")
         .menu(&menu)
@@ -333,6 +357,11 @@ fn main() {
         qr_svg: Mutex::new(None),
         downloading_model: AtomicBool::new(false),
         model_error: Mutex::new(None),
+        shutdown: Arc::new(tokio::sync::Notify::new()),
+        engine_done: {
+            let (tx, rx) = std::sync::mpsc::channel();
+            (tx, Mutex::new(rx))
+        },
     };
 
     tauri::Builder::default()
@@ -375,6 +404,15 @@ fn main() {
                     }
                 });
             }
+            // Autoprueba: COLIBRI_QUIT_AFTER=N sale a los N segundos por la misma
+            // vía que "Salir de Colibrí", para comprobar el cierre sin intervención.
+            if let Some(secs) = std::env::var("COLIBRI_QUIT_AFTER").ok().and_then(|v| v.parse::<u64>().ok()) {
+                let h = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                    h.exit(0);
+                });
+            }
             if was_linked {
                 start_engine(&handle);
             }
@@ -404,6 +442,16 @@ fn main() {
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = _event {
                 show_main(_app);
+            }
+            if let tauri::RunEvent::Exit = _event {
+                // Salida ordenada: cerrar la conexión con WhatsApp (guarda la
+                // sesión) y terminar sin pasar por los destructores de Whisper.
+                let app = _app.state::<App>();
+                if app.engine_running.load(Ordering::Relaxed) {
+                    app.shutdown.notify_one();
+                    let _ = app.engine_done.1.lock().unwrap().recv_timeout(std::time::Duration::from_secs(4));
+                }
+                colibri::exit_now(0);
             }
         });
 }

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Fallo de seguridad o privacidad
+    url: https://github.com/achilan/colibri/security/advisories/new
+    about: Avísanos en privado, no en un issue público.

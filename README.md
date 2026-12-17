@@ -1,94 +1,208 @@
+<div align="center">
+
+<img src="docs/img/icono.png" width="112" alt="Icono de Colibrí">
+
 # Colibrí
 
-Tu WhatsApp, legible para cualquier IA por MCP, sin salir de tu equipo.
+**Tus chats de WhatsApp, al alcance de tu IA, sin salir de tu equipo.**
 
-Colibrí se vincula a tu WhatsApp como un dispositivo más, guarda los mensajes en una base SQLite local, convierte las notas de voz en texto con Whisper y lo expone por MCP. No marca nada como leído y no te muestra "en línea". La IA no puede enviar mensajes por su cuenta: como mucho prepara un borrador que tú apruebas.
+Creado por [Anthony Chilán](https://github.com/achilan)
 
-> Colibrí usa una librería no oficial (`whatsapp-rust`). WhatsApp no autoriza este tipo de conexión y podría suspender una cuenta por usarla. Si prefieres no asumir ese riesgo, usa solo la importación de chats exportados.
+[![Licencia MIT](https://img.shields.io/badge/licencia-MIT-0a8376)](LICENSE)
+[![macOS 12+](https://img.shields.io/badge/macOS-12%2B%20Apple%20Silicon-0a8376)](#instalar)
+[![Hecho con Rust](https://img.shields.io/badge/hecho%20con-Rust%20%2B%20Tauri-0a8376)](#cómo-funciona)
+[![MCP](https://img.shields.io/badge/protocolo-MCP-0a8376)](https://modelcontextprotocol.io)
 
-## Qué hay aquí
+### [Descargar para Mac](https://github.com/achilan/colibri/releases/latest/download/Colibri-mac-apple-silicon.dmg)
 
-| Carpeta | Qué es |
+<sub>Apple Silicon (M1 o posterior) · macOS 12 o posterior · [todas las versiones](https://github.com/achilan/colibri/releases)</sub>
+
+<br>
+
+<img src="docs/img/chat.jpg" width="760" alt="Colibrí mostrando un chat con una nota de voz ya transcrita">
+
+</div>
+
+<details>
+<summary><b>English</b></summary>
+
+<br>
+
+Colibrí is a local-first desktop app that makes your WhatsApp chats readable by any AI assistant through the [Model Context Protocol](https://modelcontextprotocol.io). It links to your account as a companion device, stores messages in a local SQLite database, transcribes voice notes on-device with Whisper, and exposes everything through an MCP server.
+
+It is read-only by default. The AI can draft a message, but nothing is sent until you approve it. Card numbers, passwords and verification codes are redacted before any text reaches the AI.
+
+Built with Rust, Tauri and React. The interface is currently in Spanish. Colibrí relies on an unofficial WhatsApp library; using it may violate WhatsApp's Terms of Service.
+
+</details>
+
+## Qué hace
+
+Pregúntale a tu IA "¿qué me escribieron hoy?", "¿qué decía el audio de mi jefe?" o "¿dónde me pasaron la dirección del consultorio?" y que responda leyendo tus chats de verdad.
+
+- **Se vincula como WhatsApp Web.** Escaneas un código QR una vez. Sin claves de API ni cuenta Business.
+- **Todo se guarda en tu equipo.** Mensajes e historial viven en una base SQLite local. No hay servidor de Colibrí ni telemetría.
+- **Las notas de voz se vuelven texto.** Whisper las transcribe en tu equipo, así que la IA las lee y puedes buscarlas por su contenido.
+- **Sirve a cualquier IA.** Claude, Cursor, LM Studio o cualquier cliente compatible con MCP. Se conecta con un botón.
+- **No deja rastro.** No marca nada como leído y no te muestra "en línea".
+- **Tú mandas.** Ocultas chats a la IA, ves cada consulta que hace y apruebas cada mensaje antes de que salga.
+
+## Privacidad
+
+Colibrí está pensado para que la IA vea lo justo.
+
+| Protección | Cómo funciona |
 |---|---|
-| `src/` | El motor: almacén, importador, conector de WhatsApp, audios y servidor MCP. También la línea de comandos `colibri`. |
-| `app/` | La app de escritorio (Tauri + React) para Mac y Windows. |
+| **Datos locales** | La base de datos, los audios, el modelo de transcripción y la sesión de WhatsApp están en una carpeta privada de tu equipo. |
+| **Filtro de datos delicados** | Antes de entregar un mensaje o una transcripción a la IA, los números de tarjeta, códigos de seguridad, contraseñas y códigos de verificación se sustituyen por `[oculto]`. |
+| **Chats ocultos** | Con un interruptor, un chat deja de existir para la IA: no lo lee, no lo encuentra y no lo lista. |
+| **Envíos con aprobación** | La IA solo puede dejar un borrador. El mensaje sale cuando tú pulsas Enviar. Apagado por defecto. |
+| **Fotos a petición** | La IA pide una foto concreta y solo si lo permites. Apagado por defecto. |
+| **Registro de actividad** | Cada consulta de cada app de IA queda anotada y la puedes revisar. |
+| **Defensa ante instrucciones ocultas** | Todo contenido de chat se entrega marcado como datos de terceros, no como instrucciones. |
 
-## La app de escritorio
+Tres límites que conviene conocer:
 
-```bash
-cd app && npm install && npm run tauri build
+- El filtro reconoce patrones. Una contraseña enviada sola, sin ninguna palabra que la delate, no se detecta. Para conversaciones delicadas, oculta el chat.
+- Las fotos no pasan por el filtro: una imagen de una tarjeta se vería completa.
+- Lo que una IA en la nube lea de tus chats viaja a su proveedor. Con un modelo local, nada sale de tu equipo.
+
+<div align="center">
+<img src="docs/img/conectar.jpg" width="640" alt="Pantalla Conectar una IA, con un botón por aplicación y los permisos de la IA">
+</div>
+
+## Instalar
+
+1. [Descarga el DMG](https://github.com/achilan/colibri/releases/latest/download/Colibri-mac-apple-silicon.dmg) y arrastra Colibrí a Aplicaciones.
+2. Ábrela. La primera vez macOS la bloquea porque la app no está firmada con una cuenta de desarrollador de Apple: ve a **Ajustes del Sistema > Privacidad y seguridad** y pulsa **Abrir igualmente**.
+3. Pulsa **Vincular WhatsApp** y escanea el código desde tu teléfono: WhatsApp > Ajustes > Dispositivos vinculados.
+4. En **Conectar una IA**, pulsa **Conectar** junto a tu app de IA y reiníciala. Desde ahí también descargas el modelo de transcripción (unos 570 MB, una sola vez).
+
+Colibrí no pide permisos de micrófono, cámara, contactos ni pantalla. Al cerrar la ventana sigue sincronizando desde la barra de menús.
+
+Para actualizar, descarga la versión nueva y reemplaza la app. Tus chats y tu vinculación se conservan.
+
+## Cómo funciona
+
+```mermaid
+flowchart LR
+    WA[WhatsApp] -->|dispositivo vinculado| C[Conector]
+    subgraph Tu equipo
+        C --> DB[(SQLite + búsqueda)]
+        DB <--> W[Whisper local]
+        DB --> F[Filtro de datos delicados]
+        F --> MCP[Servidor MCP]
+    end
+    MCP --> IA[Tu IA]
+    IA -.->|borrador| A{Tú apruebas}
+    A -.-> C
 ```
 
-El resultado queda en `target/release/bundle/` (`Colibrí.app` y `.dmg` en Mac; instalador `.exe` en Windows). Para desarrollar con recarga en vivo: `npm run tauri dev`.
+Un solo ejecutable hace de app de escritorio y, lanzado con el argumento `mcp`, de servidor MCP.
 
-Al abrirla por primera vez muestra un código QR: escanéalo desde WhatsApp > Dispositivos vinculados. Desde la app puedes leer tus chats, buscar, ocultar chats a la IA, ver qué ha leído cada IA y copiar la configuración para conectarla.
+| Pieza | Tecnología |
+|---|---|
+| Conexión con WhatsApp | [`whatsapp-rust`](https://github.com/oxidezap/whatsapp-rust) |
+| Almacén y búsqueda | SQLite con FTS5 (`rusqlite`) |
+| Transcripción | [whisper.cpp](https://github.com/ggml-org/whisper.cpp) vía `whisper-rs`, con GPU en Mac |
+| Decodificación de audio | [`opus-pure`](https://github.com/stephenberry/opus-pure), en Rust puro |
+| Servidor MCP | [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk), el SDK oficial |
+| App de escritorio | [Tauri 2](https://tauri.app) + React |
 
-## La línea de comandos
+### Herramientas MCP
+
+| Herramienta | Qué hace |
+|---|---|
+| `list_chats` | Chats recientes, con mensajes sin leer |
+| `read_chat` | Mensajes de un chat, con los audios ya transcritos |
+| `search_messages` | Búsqueda en mensajes y transcripciones, sin distinguir tildes |
+| `get_context` | Un mensaje con los que lo rodean |
+| `catch_up` | Lo nuevo desde una fecha, agrupado por chat |
+| `transcribe` | La transcripción de una nota de voz |
+| `send_message` | Deja un borrador para que lo apruebes (requiere permiso) |
+| `outbox_status` | Si un borrador se envió, se descartó o sigue esperando |
+| `view_image` | Una foto concreta de un chat (requiere permiso) |
+| `status` | Estado de la sincronización y de la cola de audios |
+
+Para un cliente que Colibrí no conecte con un botón:
+
+```json
+{ "mcpServers": { "whatsapp": { "command": "/Applications/Colibrí.app/Contents/MacOS/colibri-app", "args": ["mcp"] } } }
+```
+
+## Compilar desde el código
+
+Necesitas [Rust](https://rustup.rs), [Node.js](https://nodejs.org) y, para la transcripción, `cmake`.
 
 ```bash
-cargo build --release
+git clone https://github.com/achilan/colibri.git
+cd colibri/app
+npm install
+npm run tauri build -- --features whisper
 ```
+
+El resultado queda en `target/release/bundle/`. Para desarrollar con recarga en vivo, `npm run tauri dev`.
+
+### Línea de comandos
+
+El motor también funciona sin interfaz (`cargo build --release --features whisper`):
 
 | Comando | Qué hace |
 |---|---|
 | `colibri link` | Muestra el QR en la terminal y empieza a sincronizar |
-| `colibri daemon` | Mantiene la sincronización y transcribe los audios que llegan |
-| `colibri mcp` | Servidor MCP por stdio (lo lanza tu cliente de IA) |
+| `colibri daemon` | Mantiene la sincronización y transcribe lo que llega |
+| `colibri mcp` | Servidor MCP por stdio |
 | `colibri import chat.zip --me "Tu Nombre"` | Importa un chat exportado desde el teléfono |
-| `colibri status` | Qué hay guardado y qué falta |
-| `colibri chats` · `read <chat>` · `search <texto>` | Consultas rápidas |
+| `colibri connect [app]` | Conecta una app de IA; sin nombre, las lista |
+| `colibri status` · `chats` · `read <chat>` · `search <texto>` | Consultas rápidas |
 | `colibri block <chat>` · `allow <chat>` | Oculta o muestra un chat a la IA |
-| `colibri model` · `colibri transcribe` | Descarga el modelo de Whisper y transcribe lo pendiente |
-| `colibri log` | Qué ha leído cada cliente de IA |
-| `colibri connect [app]` | Conecta una app de IA con un comando; sin nombre, las lista |
-| `colibri outbox` · `approve <id>` · `reject <id>` | Mensajes preparados por la IA y tu decisión |
-| `colibri permit send\|images on\|off` | Permisos de la IA |
-| `colibri mcp-config` | Imprime la configuración para tu cliente de IA |
+| `colibri outbox` · `approve <id>` · `reject <id>` | Borradores de la IA y tu decisión |
+| `colibri permit send\|images\|chat on\|off` | Permisos de la IA |
+| `colibri model` · `transcribe` · `log` | Modelo de Whisper, cola de audios y registro de actividad |
 
-## Conectar una IA
+Los datos viven en `~/Library/Application Support/colibri` (o donde indique `COLIBRI_HOME`).
 
-En la app, abre "Conectar una IA" y pulsa **Conectar** junto a Claude, Cursor o LM Studio: Colibrí escribe la configuración por ti (guarda antes una copia del archivo) y solo tienes que reiniciar esa app. Desde la terminal: `colibri connect claude`.
+## Estado del proyecto
 
-Para cualquier otro cliente compatible con MCP, pega esto en su configuración:
+Colibrí es joven. Esto es lo que está probado y lo que no:
 
-```json
-{ "mcpServers": { "whatsapp": { "command": "/ruta/a/colibri", "args": ["mcp"] } } }
-```
+| | Estado |
+|---|---|
+| macOS con Apple Silicon | Probado: vinculación, historial, mensajes en vivo, audios, envíos con aprobación |
+| Mac con Intel | Sin compilar ni probar |
+| Windows | El código es el mismo, pero aún no se ha compilado ni probado |
+| Fotos por MCP | Implementado; falta probarlo con fotos reales |
+| Confirmación de envío dentro del chat de la IA | Probada con un cliente de pruebas; depende de que tu app de IA admita *elicitation* |
 
-Herramientas disponibles: `list_chats`, `read_chat`, `search_messages`, `get_context`, `catch_up`, `transcribe`, `status`, y con permiso `send_message`, `outbox_status` y `view_image`.
+Límites conocidos:
 
-## Privacidad y permisos
+- No se guardan reacciones, ediciones ni mensajes borrados. Videos, documentos y stickers se registran sin su contenido.
+- WhatsApp entrega un historial parcial al vincular. Lo más antiguo se completa importando chats exportados.
+- Los audios del historial se descargan si son de los últimos 30 días.
+- La base de datos no está cifrada por Colibrí: depende del cifrado de disco del sistema.
+- La app no está firmada ni notarizada por Apple, de ahí el aviso al abrirla por primera vez.
 
-- **Filtro de datos delicados.** Antes de entregar un mensaje o una transcripción a la IA, Colibrí sustituye por `[oculto]` los números de tarjeta, códigos de seguridad, contraseñas y códigos de verificación que detecta. Es una red de seguridad por patrones, no una garantía: una contraseña enviada sola, sin ninguna palabra que la delate, no se reconoce.
-- **Chats ocultos.** Con el interruptor "Visible para la IA" (o `colibri block <chat>`) un chat deja de existir para la IA.
-- **Enviar mensajes** (apagado por defecto). La IA solo deja un borrador; el mensaje sale cuando pulsas Enviar en la app o ejecutas `colibri approve <id>`. Actívalo en "Conectar una IA" o con `colibri permit send on`.
-- **Ver fotos** (apagado por defecto). La IA pide una foto concreta y Colibrí la descarga en ese momento. Las fotos no pasan por el filtro: una imagen de una tarjeta se vería completa. `colibri permit images on`.
-- **Registro.** "Actividad de la IA" (o `colibri log`) muestra cada consulta de cada cliente.
-- **Segundo plano.** Cerrar la ventana no detiene Colibrí: sigue sincronizando desde la barra de menús (bandeja en Windows), donde puedes volver a abrirla o salir.
+## Aviso
 
-Lo que una IA en la nube lea de tus chats viaja a su proveedor. Con un modelo local (Ollama, LM Studio), nada sale del equipo.
+Colibrí es un proyecto independiente. No está afiliado, respaldado ni autorizado por WhatsApp ni por Meta.
 
-## Notas de voz
+Se conecta mediante una librería no oficial. WhatsApp no permite este tipo de conexión en sus condiciones de uso y podría suspender una cuenta por usarla. Úsalo bajo tu propia responsabilidad y solo con tu propia cuenta. Si prefieres no asumir ese riesgo, puedes usar Colibrí únicamente con chats exportados.
 
-La transcripción es opcional y se compila aparte porque necesita `cmake`:
+Tus chats contienen mensajes de otras personas. Trátalos con el mismo cuidado con el que querrías que trataran los tuyos.
 
-```bash
-cargo build --release --features whisper
-```
+## Contribuir
 
-Para la app de escritorio: `npm run tauri build -- --features whisper`.
+Las contribuciones son bienvenidas. Lee la [guía para contribuir](CONTRIBUTING.md) y, si encuentras un fallo de seguridad o privacidad, avisa en privado como indica [SECURITY.md](SECURITY.md). Lo que más ayudaría ahora mismo:
 
-Después descarga el modelo una vez con `colibri model` o desde "Conectar una IA" en la app (unos 570 MB) y asegúrate de tener `ffmpeg` instalado. En Mac usa la GPU (Metal).
+- Compilar y probar en Windows y en Mac con Intel.
+- Traducir la interfaz a otros idiomas.
+- Cifrado de la base de datos en reposo.
+- Actualizaciones automáticas.
 
-## Dónde están tus datos
+La idea original del proyecto está en [docs/VISION.md](docs/VISION.md).
 
-En una sola carpeta privada: `~/Library/Application Support/colibri` en Mac, `%APPDATA%\colibri` en Windows (o la que indiques con `COLIBRI_HOME`). Contiene `colibri.db` (mensajes), `session.db` (la sesión de WhatsApp), `media/` (audios) y `models/`. Para desvincular del todo, elimina el dispositivo desde tu teléfono y borra esa carpeta.
+## Licencia
 
-## Límites conocidos
+[MIT](LICENSE) © 2026 [Anthony Chilán](https://github.com/achilan).
 
-- No se guardan reacciones, ediciones ni mensajes borrados; los videos, documentos y stickers se registran sin su contenido.
-- Las fotos se descargan solo cuando la IA las pide; WhatsApp deja de servirlas pasado un tiempo, así que las antiguas pueden no estar disponibles.
-- La base de datos no está cifrada por Colibrí: depende del cifrado de disco del sistema (FileVault en Mac, BitLocker en Windows).
-- El historial que entrega WhatsApp al vincular es parcial; lo más antiguo se completa importando chats exportados.
-- Los audios del historial se descargan solo si son de los últimos 30 días (`--audio-days`).
-- La versión para Windows comparte todo el código pero todavía no se ha probado en un equipo con Windows.
+Colibrí se apoya en el trabajo de [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust), [whisper.cpp](https://github.com/ggml-org/whisper.cpp), [Tauri](https://tauri.app), [opus-pure](https://github.com/stephenberry/opus-pure) y el [SDK de MCP para Rust](https://github.com/modelcontextprotocol/rust-sdk).

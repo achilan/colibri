@@ -21,6 +21,24 @@ use anyhow::Result;
 use paths::Paths;
 use store::Store;
 
+/// Termina el proceso al instante, sin ejecutar los destructores globales.
+///
+/// whisper.cpp (Metal) aborta en su destructor global si el modelo sigue
+/// cargado en algún hilo, y macOS lo muestra como "se cerró inesperadamente".
+/// Llamar a esto solo después de haber cerrado bien lo importante: SQLite es
+/// seguro ante un corte así y la sesión de WhatsApp ya se habrá guardado.
+pub fn exit_now(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
+}
+
 /// Texto de estado compartido por `colibri status` y la herramienta MCP.
 pub fn status_text(store: &Store, paths: &Paths) -> Result<String> {
     let s = store.stats()?;
@@ -47,8 +65,6 @@ pub fn status_text(store: &Store, paths: &Paths) -> Result<String> {
         "no incluido en este binario (compila con --features whisper)".to_string()
     } else if !paths.model_file(&model).exists() {
         format!("falta el modelo {model} (ejecuta `colibri model`)")
-    } else if !audio::ffmpeg_available() {
-        "falta ffmpeg para decodificar los audios".to_string()
     } else {
         format!("listo, modelo {model}")
     };

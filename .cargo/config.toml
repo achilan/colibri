@@ -1,0 +1,5 @@
+# Versión mínima de macOS para todo lo que se compila (Rust, whisper.cpp, SQLite).
+# Sin esto, el código en C se compila para el sistema de quien construye y
+# puede no arrancar en un Mac con un macOS anterior.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "12.0"

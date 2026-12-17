@@ -257,7 +257,9 @@ function DraftsSheet({ onClose, onChanged }) {
   );
 }
 
-function ConnectSheet({ ov, onClose, onDownload, onPermission }) {
+const joinNames = (names) => (names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} y ${names.at(-1)}`);
+
+function ConnectSheet({ ov, onClose, onDownload, onPermission, onApps }) {
   const [copied, setCopied] = useState(false);
   const [apps, setApps] = useState([]);
   const [just, setJust] = useState(null);
@@ -269,11 +271,14 @@ function ConnectSheet({ ov, onClose, onDownload, onPermission }) {
       const updated = await call(on ? "connect_ai" : "disconnect_ai", { id: app.id });
       setApps((cur) => cur.map((a) => (a.id === app.id ? updated : a)));
       setJust(on ? updated : null);
+      onApps();
     } catch (e) {
       setFailure(`No se pudo conectar ${app.name}: ${e}`);
     }
   };
-  const sorted = [...apps].sort((a, b) => Number(b.installed) - Number(a.installed));
+  const sorted = [...apps].sort((a, b) => Number(b.connected) - Number(a.connected) || Number(b.installed) - Number(a.installed));
+  const linked = apps.length ? apps.filter((a) => a.connected).map((a) => a.name) : ov.connected_apps;
+  const canAdd = apps.some((a) => a.installed && !a.connected);
   const copy = async () => {
     await navigator.clipboard.writeText(ov.mcp_config);
     setCopied(true);
@@ -282,14 +287,17 @@ function ConnectSheet({ ov, onClose, onDownload, onPermission }) {
   const s = ov.stats;
   let voice;
   if (!ov.whisper_compiled) voice = { text: "Esta versión de Colibrí no incluye el motor de transcripción. Los audios se guardan, pero la IA no verá su contenido." };
-  else if (!ov.ffmpeg) voice = { text: "Falta ffmpeg en este equipo para poder abrir los audios. Instálalo y vuelve a abrir Colibrí." };
   else if (ov.downloading_model) voice = { text: "Descargando el modelo de transcripción… puedes cerrar esta ventana." };
   else if (!ov.model_present) voice = { text: "Para convertir las notas de voz en texto hace falta descargar una vez el modelo (unos 570 MB). Después todo ocurre en este equipo.", action: true };
   else voice = { text: `Activa. ${s.transcribed.toLocaleString("es")} notas de voz ya son texto y quedan ${(s.to_transcribe + s.to_download).toLocaleString("es")} en cola.`, ok: true };
 
   return (
-    <Sheet title="Conectar una IA" onClose={onClose} wide>
-      <p className="lead">Elige la app con la que quieres preguntar por tus chats. Colibrí la deja lista por ti: no hay nada que copiar ni configurar. La IA podrá leer y buscar en tus chats, pero no enviar mensajes.</p>
+    <Sheet title={linked.length ? "Tus IA conectadas" : "Conectar una IA"} onClose={onClose} wide>
+      {linked.length ? (
+        <p className="lead">{joinNames(linked)} ya {linked.length === 1 ? "puede" : "pueden"} leer y buscar en tus chats.{canAdd ? " Puedes conectar otra app cuando quieras." : ""} Lo demás lo decides tú más abajo.</p>
+      ) : (
+        <p className="lead">Elige la app con la que quieres preguntar por tus chats. Colibrí la deja lista por ti: no hay nada que copiar ni configurar. La IA podrá leer y buscar en tus chats; lo demás lo decides tú más abajo.</p>
+      )}
       <ul className="apps">
         {sorted.map((a) => (
           <li key={a.id} className={a.installed ? "" : "missing"}>
@@ -327,6 +335,12 @@ function ConnectSheet({ ov, onClose, onDownload, onPermission }) {
           <Switch checked={ov.allow_send} onChange={(v) => onPermission("send", v)} label="Preparar mensajes" />
           <p className="hint">La IA puede dejar un mensaje listo, pero nunca lo envía: aparece aquí y sale solo cuando pulsas Enviar.</p>
         </div>
+        {ov.allow_send && (
+          <div className="perm">
+            <Switch checked={ov.approve_in_chat} onChange={(v) => onPermission("chat", v)} label="Aprobar desde el chat de la IA" />
+            <p className="hint">Si tu app de IA sabe preguntar, la confirmación aparece en el mismo chat donde pediste el mensaje. Si no, el mensaje espera aquí como siempre.</p>
+          </div>
+        )}
         <div className="perm">
           <Switch checked={ov.allow_images} onChange={(v) => onPermission("images", v)} label="Ver fotos" />
           <p className="hint">La IA puede pedir una foto concreta de un chat. Las fotos no se pueden filtrar: una imagen de una tarjeta o un documento se vería completa.</p>
@@ -346,6 +360,8 @@ function ConnectSheet({ ov, onClose, onDownload, onPermission }) {
 
       <h3>Tus datos</h3>
       <p className="hint">{s.messages.toLocaleString("es")} mensajes de {s.chats.toLocaleString("es")} chats, guardados solo en este equipo, en <code>{ov.data_dir}</code>.</p>
+
+      <p className="credit">Colibrí {ov.version}, creado por {ov.author}. Código abierto en github.com/achilan/colibri</p>
     </Sheet>
   );
 }
@@ -394,6 +410,7 @@ function Welcome({ ov, onLink, onImport }) {
           </ol>
           <p className="hint">Colibrí usa una conexión no oficial, igual que otras apps de terceros. WhatsApp no la autoriza y podría suspender una cuenta por usarla.</p>
           <button className="link" onClick={onImport}>Prefiero importar un chat exportado</button>
+          <p className="credit">Colibrí {ov.version}, creado por {ov.author}</p>
         </div>
         <div className="qr-panel">
           {waiting ? (
@@ -560,7 +577,11 @@ export default function App() {
           <button className="btn attention" onClick={() => setSheet("drafts")}>{ov.pending_drafts === 1 ? "1 mensaje por aprobar" : `${ov.pending_drafts} mensajes por aprobar`}</button>
         )}
         <button className="icon-btn" title="Actividad de la IA" aria-label="Actividad de la IA" onClick={() => setSheet("activity")}><Icon name="clock" size={18} /></button>
-        <button className="btn tinted" onClick={() => setSheet("connect")}>Conectar una IA</button>
+        <button className="btn tinted" onClick={() => setSheet("connect")}>
+          {ov.connected_apps.length === 0 ? "Conectar una IA" : (
+            <><span className="dot on" aria-hidden="true" />{ov.connected_apps.length === 1 ? `Conectada con ${ov.connected_apps[0]}` : `${ov.connected_apps.length} IA conectadas`}</>
+          )}
+        </button>
       </div>
 
       {sheet === "connect" && (
@@ -569,6 +590,7 @@ export default function App() {
           onClose={() => setSheet(null)}
           onDownload={() => call("download_model").then(refresh)}
           onPermission={(what, on) => call("set_permission", { what, on }).then(refresh)}
+          onApps={refresh}
         />
       )}
       {sheet === "drafts" && <DraftsSheet onClose={() => { setSheet(null); refresh(); }} onChanged={(text) => { say(text); refresh(); }} />}

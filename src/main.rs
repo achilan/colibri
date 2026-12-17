@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 #[derive(Parser)]
-#[command(name = "colibri", version, about = "Tu WhatsApp, legible para cualquier IA, sin salir de tu máquina")]
+#[command(name = "colibri", version, author = "Anthony Chilán", after_help = "Creado por Anthony Chilán · https://github.com/achilan/colibri", about = "Tu WhatsApp, legible para cualquier IA, sin salir de tu máquina")]
 struct Cli {
     /// Carpeta de datos (por defecto la del sistema, o COLIBRI_HOME).
     #[arg(long, global = true)]
@@ -91,6 +91,7 @@ enum Command {
     /// Descarta un mensaje preparado.
     Reject { id: i64 },
     /// Permisos de la IA: `colibri permit send on`, `colibri permit images off`.
+    /// `chat` hace que la aprobación de envíos se pida en el chat de la IA.
     Permit { what: String, state: String },
     /// Conecta Colibrí a una app de IA (claude, cursor, lmstudio). Sin nombre, las lista.
     Connect {
@@ -147,6 +148,8 @@ fn main() -> Result<()> {
                 rt.block_on(wa::run(paths, Arc::new(Mutex::new(store)), audio_days, true, notify, async {
                     let _ = tokio::signal::ctrl_c().await;
                 }))?;
+                // La conexión ya se cerró en orden; evitamos el aborto de Whisper al salir.
+                colibri::exit_now(0);
             }
             #[cfg(not(feature = "whatsapp"))]
             {
@@ -246,7 +249,8 @@ fn main() -> Result<()> {
             let key = match what.as_str() {
                 "send" | "enviar" => "allow_send",
                 "images" | "fotos" => "allow_images",
-                _ => bail!("permisos disponibles: send, images"),
+                "chat" => "approve_in_chat",
+                _ => bail!("permisos disponibles: send, images, chat"),
             };
             let on = matches!(state.as_str(), "on" | "si" | "sí" | "1");
             store.set_flag(key, on)?;
