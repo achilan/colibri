@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{Emitter, Manager, State};
+use tauri_plugin_updater::UpdaterExt;
 
 struct App {
     paths: Paths,
@@ -25,6 +26,10 @@ struct App {
     qr_svg: Mutex<Option<String>>,
     downloading_model: AtomicBool,
     model_error: Mutex<Option<String>>,
+    /// Versión nueva disponible, si la hay.
+    update: Mutex<Option<UpdateInfo>>,
+    updating: AtomicBool,
+    update_error: Mutex<Option<String>>,
     /// Pide al motor que cierre la conexión con WhatsApp en orden.
     shutdown: Arc<tokio::sync::Notify>,
     /// El motor avisa por aquí cuando ha terminado de cerrar.
@@ -54,6 +59,15 @@ struct Overview {
     pending_drafts: i64,
     /// Nombres de las apps de IA que ya están conectadas.
     connected_apps: Vec<&'static str>,
+    update: Option<UpdateInfo>,
+    updating: bool,
+    update_error: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+struct UpdateInfo {
+    version: String,
+    notes: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -109,6 +123,9 @@ fn overview(app: State<'_, App>) -> Result<Overview, String> {
         approve_in_chat: store.flag("approve_in_chat"),
         pending_drafts: store.outbox_pending(),
         connected_apps: connect::apps().into_iter().filter(|a| a.connected).map(|a| a.name).collect(),
+        update: app.update.lock().unwrap().clone(),
+        updating: app.updating.load(Ordering::Relaxed),
+        update_error: app.update_error.lock().unwrap().clone(),
     })
 }
 
@@ -196,6 +213,79 @@ fn set_permission(app: State<'_, App>, what: String, on: bool) -> Result<(), Str
         _ => return Err("permiso desconocido".into()),
     };
     app.store.lock().unwrap().set_flag(key, on).map_err(err)
+}
+
+/// Pregunta a GitHub si hay una versión más nueva. Las versiones van firmadas
+/// con la clave del proyecto y la app rechaza cualquiera que no lo esté.
+async fn check_update(handle: &tauri::AppHandle) -> Option<tauri_plugin_updater::Update> {
+    let found = match handle.updater() {
+        Ok(updater) => updater.check().await,
+        Err(e) => Err(e),
+    };
+    let app = handle.state::<App>();
+    match found {
+        Ok(update) => {
+            *app.update.lock().unwrap() =
+                update.as_ref().map(|u| UpdateInfo { version: u.version.clone(), notes: u.body.clone() });
+            let _ = handle.emit("colibri", WaEvent::Changed);
+            update
+        }
+        Err(e) => {
+            log::info!("no pude comprobar actualizaciones: {e}");
+            None
+        }
+    }
+}
+
+/// Cierra la conexión en orden, abre la app recién instalada y sale.
+fn relaunch(handle: &tauri::AppHandle) -> ! {
+    let app = handle.state::<App>();
+    if app.engine_running.load(Ordering::Relaxed) {
+        app.shutdown.notify_one();
+        let _ = app.engine_done.1.lock().unwrap().recv_timeout(std::time::Duration::from_secs(4));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        // En Mac se abre el paquete .app; en el resto, el ejecutable.
+        let bundle = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(|p| p.to_path_buf());
+        let _ = match bundle {
+            Some(b) if cfg!(target_os = "macos") => std::process::Command::new("open").arg("-n").arg(b).spawn(),
+            _ => std::process::Command::new(exe).spawn(),
+        };
+    }
+    colibri::exit_now(0)
+}
+
+async fn run_update(handle: tauri::AppHandle) {
+    let app = handle.state::<App>();
+    if app.updating.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    *app.update_error.lock().unwrap() = None;
+    let _ = handle.emit("colibri", WaEvent::Changed);
+    let result = match check_update(&handle).await {
+        Some(update) => update.download_and_install(|_, _| {}, || {}).await.map(|_| true),
+        None => Ok(false),
+    };
+    match result {
+        Ok(true) => {
+            log::info!("actualización instalada; reiniciando");
+            relaunch(&handle);
+        }
+        Ok(false) => {}
+        Err(e) => {
+            log::warn!("no se pudo actualizar: {e}");
+            *app.update_error.lock().unwrap() = Some(e.to_string());
+        }
+    }
+    app.updating.store(false, Ordering::Relaxed);
+    let _ = handle.emit("colibri", WaEvent::Changed);
+}
+
+/// Descarga la versión nueva, comprueba su firma, la instala y reinicia.
+#[tauri::command]
+async fn install_update(handle: tauri::AppHandle) -> Result<(), String> {
+    run_update(handle).await;
+    Ok(())
 }
 
 /// Apps de IA que Colibrí puede conectar con un clic.
@@ -357,6 +447,9 @@ fn main() {
         qr_svg: Mutex::new(None),
         downloading_model: AtomicBool::new(false),
         model_error: Mutex::new(None),
+        update: Mutex::new(None),
+        updating: AtomicBool::new(false),
+        update_error: Mutex::new(None),
         shutdown: Arc::new(tokio::sync::Notify::new()),
         engine_done: {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -366,6 +459,7 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
         // Cerrar la ventana no detiene Colibrí: se queda en segundo plano.
         .on_window_event(|window, event| {
@@ -404,6 +498,38 @@ fn main() {
                     }
                 });
             }
+            // Actualizaciones: una comprobación al arrancar y otra cada seis horas.
+            // Solo avisa; instalar lo decide el usuario. La autoprueba
+            // COLIBRI_SELFTEST_UPDATE=1 instala sin preguntar y no reabre la app.
+            {
+                let h = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                    if std::env::var_os("COLIBRI_SELFTEST_UPDATE").is_some() {
+                        let code = match check_update(&h).await {
+                            Some(u) => match u.download_and_install(|_, _| {}, || {}).await {
+                                Ok(()) => {
+                                    eprintln!("AUTOPRUEBA: instalada la versión {}", u.version);
+                                    0
+                                }
+                                Err(e) => {
+                                    eprintln!("AUTOPRUEBA: fallo al instalar: {e}");
+                                    2
+                                }
+                            },
+                            None => {
+                                eprintln!("AUTOPRUEBA: no hay versión nueva");
+                                3
+                            }
+                        };
+                        colibri::exit_now(code);
+                    }
+                    loop {
+                        check_update(&h).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+                    }
+                });
+            }
             // Autoprueba: COLIBRI_QUIT_AFTER=N sale a los N segundos por la misma
             // vía que "Salir de Colibrí", para comprobar el cierre sin intervención.
             if let Some(secs) = std::env::var("COLIBRI_QUIT_AFTER").ok().and_then(|v| v.parse::<u64>().ok()) {
@@ -430,6 +556,7 @@ fn main() {
             drafts,
             decide_draft,
             set_permission,
+            install_update,
             ai_apps,
             connect_ai,
             disconnect_ai,

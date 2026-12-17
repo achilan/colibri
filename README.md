@@ -80,7 +80,7 @@ Tres límites que conviene conocer:
 
 Colibrí no pide permisos de micrófono, cámara, contactos ni pantalla. Al cerrar la ventana sigue sincronizando desde la barra de menús.
 
-Para actualizar, descarga la versión nueva y reemplaza la app. Tus chats y tu vinculación se conservan.
+Colibrí comprueba sola si hay una versión nueva y la instala cuando pulsas **Actualizar**. Cada versión va firmada y la app rechaza cualquier paquete que no lo esté. Tus chats y tu vinculación se conservan.
 
 ## Cómo funciona
 
@@ -197,7 +197,6 @@ Las contribuciones son bienvenidas. Lee la [guía para contribuir](CONTRIBUTING.
 - Compilar y probar en Windows y en Mac con Intel.
 - Traducir la interfaz a otros idiomas.
 - Cifrado de la base de datos en reposo.
-- Actualizaciones automáticas.
 
 La idea original del proyecto está en [docs/VISION.md](docs/VISION.md).
 

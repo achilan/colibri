@@ -266,3 +266,8 @@ button:focus-visible, input:focus-visible { outline: 3px solid color-mix(in srgb
 
 .credit { margin-top: 22px; font-size: 11.5px; color: var(--tertiary); user-select: text; }
 .welcome .credit { margin-top: 6px; }
+
+.update { flex: none; margin: 0 10px 8px; padding: 10px 12px; border-radius: 11px; background: var(--tint-soft); display: flex; align-items: center; gap: 10px; }
+.update-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.update-text strong { font-size: 12.5px; font-weight: 600; }
+.update-text span { font-size: 11.5px; color: var(--secondary); }

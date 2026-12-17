@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Colibrí",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "identifier": "app.colibri.desktop",
   "build": {
     "frontendDist": "../dist",
@@ -42,10 +42,20 @@
       "icons/icon.ico"
     ],
     "macOS": {
-      "minimumSystemVersion": "12.0"
+      "minimumSystemVersion": "12.0",
+      "signingIdentity": "-"
     },
     "publisher": "Anthony Chilán",
     "copyright": "© 2026 Anthony Chilán. Licencia MIT.",
-    "homepage": "https://github.com/achilan/colibri"
+    "homepage": "https://github.com/achilan/colibri",
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDYxRUU0QjY1NUY4QzM5NjEKUldSaE9ZeGZaVXZ1WWE1Q2k4QnRLZmZweURUeUh2dFUrUWx1YXhHSDE1Z3dNWm43L3JaYXZ4SloK",
+      "endpoints": [
+        "https://github.com/achilan/colibri/releases/latest/download/latest.json"
+      ]
+    }
   }
 }

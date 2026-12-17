@@ -553,6 +553,15 @@ export default function App() {
           {chats.length === 0 && hits.length === 0 && <p className="list-empty">Nada coincide con «{query}».</p>}
           {empty && ov.linked && <p className="list-empty">Sincronizando tu historial. Los chats irán apareciendo en unos minutos.</p>}
         </nav>
+        {ov.update && (
+          <div className="update" role="status">
+            <div className="update-text">
+              <strong>{ov.updating ? "Actualizando Colibrí…" : `Colibrí ${ov.update.version} está disponible`}</strong>
+              <span>{ov.update_error ? `No se pudo instalar: ${ov.update_error}` : ov.updating ? "Se reiniciará sola al terminar." : "Tus chats y tu vinculación se conservan."}</span>
+            </div>
+            {!ov.updating && <button className="btn primary" onClick={() => { call("install_update"); setTimeout(refresh, 300); }}>Actualizar</button>}
+          </div>
+        )}
         <footer className="sidebar-foot">
           <span className={`dot ${ov.connection === "connected" ? "on" : ov.connection === "offline" || ov.connection === "needs_link" ? "off" : "idle"}`} />
           <span className="foot-label">{connLabel[ov.connection]}</span>

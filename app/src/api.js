@@ -88,7 +88,8 @@ function mock(cmd, args) {
         downloading_model: false, model_error: null,
         mcp_config: JSON.stringify({ mcpServers: { colibri: { command: "/Applications/Colibrí.app/Contents/MacOS/colibri-app", args: ["mcp"] } } }, null, 2),
         data_dir: "~/Library/Application Support/colibri",
-        allow_send: demoPerms.send, allow_images: demoPerms.images, approve_in_chat: !!demoPerms.chat, connected_apps: demoApps.filter((a) => a.connected).map((a) => a.name), pending_drafts: demoDrafts.length,
+        allow_send: demoPerms.send, allow_images: demoPerms.images, approve_in_chat: !!demoPerms.chat, connected_apps: demoApps.filter((a) => a.connected).map((a) => a.name),
+        update: demoState === "actualizacion" ? { version: "0.3.0", notes: null } : null, updating: false, update_error: null, pending_drafts: demoDrafts.length,
       };
     case "list_chats": {
       if (demoState === "needs_link" || demoState === "waiting_scan") return [];

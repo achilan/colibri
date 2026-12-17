@@ -1,0 +1,39 @@
+COLIBRÍ @VERSION@
+Tus chats de WhatsApp, al alcance de tu IA, sin salir de tu Mac.
+
+QUÉ NECESITAS
+- Un Mac con chip de Apple (M1 o posterior).
+- macOS 12 o posterior.
+
+INSTALAR
+1. Arrastra Colibrí a la carpeta Aplicaciones.
+2. Abre Colibrí desde Aplicaciones. La primera vez macOS mostrará un aviso
+   y no la abrirá: es normal, porque la app no está firmada con una cuenta
+   de desarrollador de Apple.
+3. Ve a Ajustes del Sistema > Privacidad y seguridad, baja hasta el aviso
+   sobre Colibrí y pulsa "Abrir igualmente". Solo hay que hacerlo una vez.
+   (En macOS 12 a 14 también vale: clic derecho sobre Colibrí > Abrir.)
+
+Si prefieres la Terminal, este comando hace lo mismo que el paso 3:
+   xattr -dr com.apple.quarantine /Applications/Colibrí.app
+
+EMPEZAR
+1. Pulsa "Vincular WhatsApp" y escanea el código desde tu teléfono:
+   WhatsApp > Ajustes > Dispositivos vinculados > Vincular un dispositivo.
+2. Para que las notas de voz se conviertan en texto, abre "Conectar una IA"
+   y pulsa "Descargar modelo" (unos 570 MB, una sola vez).
+3. En "Conectar una IA", pulsa "Conectar" junto a tu app de IA y reiníciala.
+
+A TENER EN CUENTA
+- Colibrí usa una conexión no oficial con WhatsApp. WhatsApp no la autoriza
+  y podría suspender una cuenta por usarla.
+- Tus mensajes se guardan solo en tu Mac, en
+  ~/Library/Application Support/colibri
+- Colibrí no pide permisos de micrófono, cámara, contactos ni pantalla.
+- Cerrar la ventana no detiene Colibrí: sigue en la barra de menús. Para
+  salir del todo usa el icono del colibrí > Salir de Colibrí.
+
+ACTUALIZAR
+Colibrí comprueba sola si hay una versión nueva y te avisa con un botón
+"Actualizar". Tus chats y tu vinculación se conservan: no hay que volver a
+escanear.

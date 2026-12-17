@@ -45,7 +45,16 @@ No incluyas chats, números de teléfono, capturas con conversaciones reales ni 
 - Compilar y probar en Windows y en Mac con Intel.
 - Traducir la interfaz.
 - Cifrado de la base de datos en reposo.
-- Actualizaciones automáticas.
+
+## Publicar una versión
+
+Solo quien mantiene el proyecto puede hacerlo, porque hace falta la clave que firma las actualizaciones (no está en el repositorio):
+
+```bash
+scripts/release.sh 0.3.0 "Qué cambia en esta versión"
+```
+
+El script sube la versión, pasa las pruebas, compila, crea el DMG y el paquete de actualización, y publica la release. Las apps instaladas la detectan solas.
 
 ## Licencia
 
