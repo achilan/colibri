@@ -1,0 +1,475 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { call, onEvent, pickChatFile } from "./api.js";
+
+// ── Fechas ────────────────────────────────────────────────────────────────
+
+const fmtTime = new Intl.DateTimeFormat("es", { hour: "2-digit", minute: "2-digit" });
+const fmtWeekday = new Intl.DateTimeFormat("es", { weekday: "long" });
+const fmtShort = new Intl.DateTimeFormat("es", { day: "numeric", month: "numeric", year: "2-digit" });
+const fmtDay = new Intl.DateTimeFormat("es", { weekday: "long", day: "numeric", month: "long" });
+const fmtDayYear = new Intl.DateTimeFormat("es", { day: "numeric", month: "long", year: "numeric" });
+
+const startOfDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+const daysAgo = (ts) => Math.round((startOfDay(new Date()) - startOfDay(new Date(ts * 1000))) / 86400000);
+
+function listTime(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  const ago = daysAgo(ts);
+  if (ago <= 0) return fmtTime.format(d);
+  if (ago === 1) return "ayer";
+  if (ago < 7) return fmtWeekday.format(d);
+  return fmtShort.format(d);
+}
+
+function dayLabel(ts) {
+  const d = new Date(ts * 1000);
+  const ago = daysAgo(ts);
+  if (ago <= 0) return "Hoy";
+  if (ago === 1) return "Ayer";
+  if (d.getFullYear() !== new Date().getFullYear()) return fmtDayYear.format(d);
+  const s = fmtDay.format(d);
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+const clock = (secs) => `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+
+// ── Piezas pequeñas ───────────────────────────────────────────────────────
+
+const paths = {
+  search: "M10.5 17a6.5 6.5 0 1 1 0-13 6.5 6.5 0 0 1 0 13Zm5-1.5L20 20",
+  mic: "M12 3.5a2.7 2.7 0 0 0-2.7 2.7v5.3a2.7 2.7 0 0 0 5.4 0V6.2A2.7 2.7 0 0 0 12 3.5ZM6.5 11.3a5.5 5.5 0 0 0 11 0M12 16.8v3.7",
+  eyeOff: "M4 4l16 16M9.9 5.4A9.6 9.6 0 0 1 12 5.2c5 0 8.3 4.6 9 6.8a11.7 11.7 0 0 1-2.9 4M6.2 7.2C4.400 8.600 3.300 10.600 3 12c.7 2.200 4 6.800 9 6.800 1.100 0 2.100-.2 3-.6M9.900 9.900a3 3 0 0 0 4.200 4.200",
+  plus: "M12 5v14M5 12h14",
+  clock: "M12 20.500a8.500 8.500 0 1 0 0-17 8.500 8.500 0 0 0 0 17ZM12 7.500V12l3 2",
+  group: "M9 11.500a3.200 3.200 0 1 0 0-6.400 3.200 3.200 0 0 0 0 6.400ZM3 19c.3-3 2.800-4.800 6-4.800s5.700 1.800 6 4.800M16 11.300a2.700 2.700 0 1 0-.9-5.200M17.300 14.400c2.100.5 3.500 2.100 3.700 4.600",
+  photo: "M5 5.500h14a1.500 1.500 0 0 1 1.500 1.500v10a1.500 1.500 0 0 1-1.500 1.500H5A1.500 1.500 0 0 1 3.500 17V7A1.500 1.500 0 0 1 5 5.500ZM4 16l4.500-4.500 3.500 3.500 2.500-2.500L20 17.500M15.500 9.500h.01",
+  doc: "M7 3.500h7l4.500 4.500v11a1.500 1.500 0 0 1-1.500 1.500H7A1.500 1.500 0 0 1 5.500 19V5A1.500 1.500 0 0 1 7 3.500ZM14 3.500V8h4.500",
+  check: "M5 12.500l4.500 4.500L19 7.500",
+  phone: "M8 3.500h8A1.500 1.500 0 0 1 17.500 5v14a1.500 1.500 0 0 1-1.500 1.500H8A1.500 1.500 0 0 1 6.500 19V5A1.500 1.500 0 0 1 8 3.500ZM10.500 17.500h3",
+};
+
+function Icon({ name, size = 16 }) {
+  return (
+    <svg className="icon" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={paths[name]} />
+    </svg>
+  );
+}
+
+function Avatar({ name, group, size = 40 }) {
+  const initials = useMemo(() => {
+    const words = name.replace(/[^\p{L}\p{N} ]/gu, " ").split(/\s+/).filter(Boolean);
+    return ((words[0]?.[0] ?? "") + (words[1]?.[0] ?? "")).toUpperCase() || "#";
+  }, [name]);
+  return (
+    <span className="avatar" style={{ width: size, height: size, fontSize: size * 0.38 }} aria-hidden="true">
+      {group ? <Icon name="group" size={size * 0.52} /> : initials}
+    </span>
+  );
+}
+
+function Switch({ checked, onChange, label }) {
+  return (
+    <label className="switch">
+      <span className="switch-label">{label}</span>
+      <input type="checkbox" role="switch" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+      <span className="switch-track" aria-hidden="true"><span className="switch-thumb" /></span>
+    </label>
+  );
+}
+
+const kindLabel = { image: "Foto", video: "Video", document: "Documento", sticker: "Sticker", location: "Ubicación", contact: "Contacto", poll: "Encuesta", media: "Archivo", audio: "Nota de voz" };
+const audioState = { pending: "Descargando…", downloaded: "Transcribiendo…", failed: "Audio no disponible", skipped: "Sin transcribir" };
+
+function previewText(m) {
+  if (!m) return "";
+  const who = m.from_me ? "Tú: " : m.is_group && m.sender ? `${m.sender.split(" ")[0]}: ` : "";
+  if (m.kind === "text") return who + (m.text ?? "");
+  if (m.kind === "audio") return who + (m.transcript ? `🎤 ${m.transcript}` : "🎤 Nota de voz");
+  return who + (kindLabel[m.kind] ?? "Mensaje") + (m.text ? `: ${m.text}` : "");
+}
+
+// ── Conversación ──────────────────────────────────────────────────────────
+
+function Bubble({ m, showSender, focused }) {
+  const side = m.from_me ? "out" : "in";
+  let content;
+  if (m.kind === "text") {
+    content = <p className="bubble-text">{m.text}</p>;
+  } else if (m.kind === "audio") {
+    content = (
+      <div className="voice">
+        <div className="voice-head">
+          <span className="voice-mic"><Icon name="mic" size={15} /></span>
+          <span>Nota de voz</span>
+          {m.duration_s != null && <span className="voice-dur">{clock(m.duration_s)}</span>}
+        </div>
+        {m.transcript ? <p className="bubble-text">{m.transcript}</p> : <p className="voice-state">{audioState[m.media_state] ?? "Pendiente"}</p>}
+      </div>
+    );
+  } else {
+    content = (
+      <div className="attachment">
+        <Icon name={m.kind === "document" ? "doc" : "photo"} size={18} />
+        <span>{kindLabel[m.kind] ?? "Archivo"}</span>
+        {m.text && <p className="bubble-text">{m.text}</p>}
+      </div>
+    );
+  }
+  return (
+    <div className={`row ${side}${focused ? " focused" : ""}`} data-pk={m.pk}>
+      <div className="bubble-wrap">
+        {showSender && <span className="sender">{m.sender || "Desconocido"}</span>}
+        <div className={`bubble ${side} k-${m.kind}`}>{content}</div>
+        <time className="stamp">{fmtTime.format(new Date(m.ts * 1000))}</time>
+      </div>
+    </div>
+  );
+}
+
+function Conversation({ chat, focusPk, version, onToggle }) {
+  const [msgs, setMsgs] = useState([]);
+  const [more, setMore] = useState(false);
+  const scroller = useRef(null);
+  const stick = useRef(true);
+  const PAGE = 120;
+
+  useEffect(() => {
+    let alive = true;
+    stick.current = true;
+    call("read_messages", { jid: chat.jid, limit: focusPk ? 400 : PAGE }).then((list) => {
+      if (!alive) return;
+      setMsgs(list ?? []);
+      setMore((list ?? []).length >= (focusPk ? 400 : PAGE));
+    });
+    return () => { alive = false; };
+  }, [chat.jid, focusPk]);
+
+  // Datos nuevos: recarga sin perder los mensajes antiguos ya cargados.
+  useEffect(() => {
+    if (!version) return;
+    call("read_messages", { jid: chat.jid, limit: Math.max(PAGE, msgs.length) }).then((list) => list && setMsgs(list));
+  }, [version]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const target = focusPk && el.querySelector(`[data-pk="${focusPk}"]`);
+    if (target) target.scrollIntoView({ block: "center" });
+    else if (stick.current) el.scrollTop = el.scrollHeight;
+  }, [msgs, focusPk]);
+
+  const loadOlder = async () => {
+    const el = scroller.current;
+    const before = el.scrollHeight;
+    const older = await call("read_messages", { jid: chat.jid, before: msgs[0].pk, limit: PAGE });
+    stick.current = false;
+    setMore((older ?? []).length >= PAGE);
+    setMsgs((cur) => [...(older ?? []), ...cur]);
+    requestAnimationFrame(() => { el.scrollTop = el.scrollHeight - before; });
+  };
+
+  let lastDay = null;
+  let lastSender = null;
+  return (
+    <section className="conversation">
+      <header className="toolbar" data-tauri-drag-region>
+        <Avatar name={chat.name} group={chat.is_group} size={32} />
+        <div className="toolbar-title" data-tauri-drag-region>
+          <h1>{chat.name}</h1>
+          <p>{chat.n_messages.toLocaleString("es")} mensajes guardados</p>
+        </div>
+        <Switch checked={chat.allowed} onChange={(v) => onToggle(chat, v)} label="Visible para la IA" />
+      </header>
+      {!chat.allowed && (
+        <p className="notice"><Icon name="eyeOff" /> Este chat está oculto: ninguna IA puede leerlo ni encontrarlo.</p>
+      )}
+      <div className="messages" ref={scroller} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}>
+        {more && <button className="link older" onClick={loadOlder}>Ver mensajes anteriores</button>}
+        {msgs.map((m) => {
+          const day = dayLabel(m.ts);
+          const newDay = day !== lastDay;
+          const showSender = chat.is_group && !m.from_me && (newDay || lastSender !== m.sender);
+          lastDay = day;
+          lastSender = m.from_me ? null : m.sender;
+          return (
+            <React.Fragment key={m.pk}>
+              {newDay && <div className="day">{day}</div>}
+              <Bubble m={m} showSender={showSender} focused={m.pk === focusPk} />
+            </React.Fragment>
+          );
+        })}
+        {msgs.length === 0 && <p className="empty-thread">Todavía no hay mensajes guardados de este chat.</p>}
+      </div>
+    </section>
+  );
+}
+
+// ── Hojas ─────────────────────────────────────────────────────────────────
+
+function Sheet({ title, onClose, children, wide }) {
+  useEffect(() => {
+    const onKey = (e) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    <div className="scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className={`sheet${wide ? " wide" : ""}`} role="dialog" aria-modal="true" aria-label={title}>
+        <header className="sheet-head">
+          <h2>{title}</h2>
+          <button className="btn" onClick={onClose}>Listo</button>
+        </header>
+        <div className="sheet-body">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+function ConnectSheet({ ov, onClose, onDownload }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    await navigator.clipboard.writeText(ov.mcp_config);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+  };
+  const s = ov.stats;
+  let voice;
+  if (!ov.whisper_compiled) voice = { text: "Esta versión de Colibrí no incluye el motor de transcripción. Los audios se guardan, pero la IA no verá su contenido." };
+  else if (!ov.ffmpeg) voice = { text: "Falta ffmpeg en este equipo para poder abrir los audios. Instálalo y vuelve a abrir Colibrí." };
+  else if (ov.downloading_model) voice = { text: "Descargando el modelo de transcripción… puedes cerrar esta ventana." };
+  else if (!ov.model_present) voice = { text: "Para convertir las notas de voz en texto hace falta descargar una vez el modelo (unos 570 MB). Después todo ocurre en este equipo.", action: true };
+  else voice = { text: `Activa. ${s.transcribed.toLocaleString("es")} notas de voz ya son texto y quedan ${(s.to_transcribe + s.to_download).toLocaleString("es")} en cola.`, ok: true };
+
+  return (
+    <Sheet title="Conectar una IA" onClose={onClose} wide>
+      <p className="lead">Copia esta configuración en tu cliente de IA: Claude Desktop, Cursor, LM Studio o cualquier otro compatible con MCP. La IA podrá leer y buscar en tus chats. No puede enviar mensajes.</p>
+      <div className="code">
+        <pre>{ov.mcp_config}</pre>
+        <button className="btn primary" onClick={copy}>{copied ? "Copiada" : "Copiar configuración"}</button>
+      </div>
+      <p className="hint">Lo que una IA en la nube lea de tus chats viaja a su proveedor. Con un modelo que corre en tu equipo, nada sale de aquí.</p>
+
+      <h3>Notas de voz</h3>
+      <div className="setting">
+        <span className={`dot ${voice.ok ? "on" : "idle"}`} />
+        <p>{voice.text}</p>
+        {voice.action && <button className="btn" onClick={onDownload}>Descargar modelo</button>}
+      </div>
+      {ov.model_error && <p className="error">No se pudo descargar: {ov.model_error}</p>}
+
+      <h3>Tus datos</h3>
+      <p className="hint">{s.messages.toLocaleString("es")} mensajes de {s.chats.toLocaleString("es")} chats, guardados solo en este equipo, en <code>{ov.data_dir}</code>.</p>
+    </Sheet>
+  );
+}
+
+const toolLabel = { read_chat: "Leyó un chat", search_messages: "Buscó en los mensajes", catch_up: "Revisó las novedades", list_chats: "Vio la lista de chats", get_context: "Leyó el contexto de un mensaje", transcribe: "Pidió una transcripción", status: "Consultó el estado" };
+
+function ActivitySheet({ onClose }) {
+  const [rows, setRows] = useState(null);
+  useEffect(() => { call("activity").then((r) => setRows(r ?? [])); }, []);
+  return (
+    <Sheet title="Actividad de la IA" onClose={onClose} wide>
+      {rows?.length === 0 && <p className="lead">Ninguna IA ha leído tus chats todavía. Cuando conectes una, aquí verás cada consulta que haga.</p>}
+      {rows?.length > 0 && (
+        <table className="activity">
+          <tbody>
+            {rows.map((r, i) => (
+              <tr key={i}>
+                <td className="muted">{listTime(r.ts)} {daysAgo(r.ts) > 0 ? fmtTime.format(new Date(r.ts * 1000)) : ""}</td>
+                <td><strong>{r.client || "Cliente MCP"}</strong></td>
+                <td>{toolLabel[r.tool] ?? r.tool}{r.chat ? `: ${r.chat}` : ""}</td>
+                <td className="muted num">{r.n > 0 ? `${r.n} mensajes` : ""}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Sheet>
+  );
+}
+
+// ── Bienvenida ────────────────────────────────────────────────────────────
+
+function Welcome({ ov, onLink, onImport }) {
+  const waiting = ov.connection === "waiting_scan" && ov.qr_svg;
+  const starting = ov.connection === "connecting";
+  return (
+    <main className="welcome" data-tauri-drag-region>
+      <div className="welcome-card">
+        <div className="welcome-copy">
+          <h1>Tus chats de WhatsApp, al alcance de tu IA</h1>
+          <p className="lead">Colibrí guarda tus mensajes en este equipo y convierte las notas de voz en texto, para que la IA que tú elijas pueda leerlos. Solo lee: no envía mensajes ni marca nada como leído.</p>
+          <ol className="steps">
+            <li>Abre WhatsApp en tu teléfono.</li>
+            <li>Entra en Ajustes y luego en Dispositivos vinculados.</li>
+            <li>Toca Vincular un dispositivo y apunta al código.</li>
+          </ol>
+          <p className="hint">Colibrí usa una conexión no oficial, igual que otras apps de terceros. WhatsApp no la autoriza y podría suspender una cuenta por usarla.</p>
+          <button className="link" onClick={onImport}>Prefiero importar un chat exportado</button>
+        </div>
+        <div className="qr-panel">
+          {waiting ? (
+            <div className="qr" dangerouslySetInnerHTML={{ __html: ov.qr_svg }} />
+          ) : (
+            <div className="qr placeholder"><Icon name="phone" size={44} /></div>
+          )}
+          {waiting ? (
+            <p className="qr-caption">Esperando a que escanees el código…</p>
+          ) : (
+            <button className="btn primary large" onClick={onLink} disabled={starting}>{starting ? "Preparando el código…" : "Vincular WhatsApp"}</button>
+          )}
+        </div>
+      </div>
+    </main>
+  );
+}
+
+// ── App ───────────────────────────────────────────────────────────────────
+
+const connLabel = { connected: "Sincronizado con WhatsApp", connecting: "Conectando…", waiting_scan: "Esperando el código", offline: "Sin conexión", needs_link: "WhatsApp sin vincular" };
+
+export default function App() {
+  const [ov, setOv] = useState(null);
+  const [chats, setChats] = useState([]);
+  const [query, setQuery] = useState("");
+  const [hits, setHits] = useState([]);
+  const [selected, setSelected] = useState(null);
+  const [focusPk, setFocusPk] = useState(null);
+  const [sheet, setSheet] = useState(null);
+  const [version, setVersion] = useState(0);
+  const [toast, setToast] = useState(null);
+  const queryRef = useRef("");
+  queryRef.current = query;
+
+  const refresh = useCallback(async () => {
+    const [o, c] = await Promise.all([call("overview"), call("list_chats", { query: queryRef.current || null })]);
+    setOv(o);
+    setChats(c ?? []);
+  }, []);
+
+  useEffect(() => {
+    refresh();
+    let timer;
+    const stop = onEvent(() => {
+      clearTimeout(timer);
+      timer = setTimeout(() => { refresh(); setVersion((v) => v + 1); }, 250);
+    });
+    const poll = setInterval(refresh, 8000);
+    return () => { clearInterval(poll); clearTimeout(timer); stop.then((off) => off()); };
+  }, [refresh]);
+
+  useEffect(() => {
+    const t = setTimeout(async () => {
+      setChats((await call("list_chats", { query: query || null })) ?? []);
+      setHits(query.trim().length >= 3 ? (await call("search_messages", { query })) ?? [] : []);
+    }, 140);
+    return () => clearTimeout(t);
+  }, [query]);
+
+  const say = (text) => { setToast(text); setTimeout(() => setToast(null), 4200); };
+
+  const importChat = async () => {
+    const file = await pickChatFile();
+    if (!file) return;
+    try {
+      say(await call("import_chat", { path: file, me: null }));
+      refresh();
+    } catch (e) {
+      say(`No se pudo importar: ${e}`);
+    }
+  };
+
+  const toggle = async (chat, allowed) => {
+    setChats((cur) => cur.map((c) => (c.jid === chat.jid ? { ...c, allowed } : c)));
+    await call("set_allowed", { jid: chat.jid, allowed });
+  };
+
+  if (!ov) return <div className="boot" data-tauri-drag-region />;
+
+  const current = chats.find((c) => c.jid === selected) ?? null;
+  const empty = chats.length === 0 && !query;
+
+  if (empty && (!ov.linked || ov.connection === "waiting_scan")) {
+    return (
+      <>
+        <Welcome ov={ov} onLink={() => call("start_link").then(refresh)} onImport={importChat} />
+        {toast && <div className="toast" role="status">{toast}</div>}
+      </>
+    );
+  }
+
+  return (
+    <div className="app">
+      <aside className="sidebar">
+        <header className="sidebar-head" data-tauri-drag-region>
+          <button className="icon-btn" title="Importar un chat exportado" aria-label="Importar un chat exportado" onClick={importChat}><Icon name="plus" size={18} /></button>
+        </header>
+        <div className="search">
+          <Icon name="search" size={14} />
+          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Buscar" aria-label="Buscar chats y mensajes" spellCheck={false} />
+        </div>
+        <nav className="chat-list" aria-label="Chats">
+          {chats.map((c) => (
+            <button key={c.jid} className={`chat${c.jid === selected ? " selected" : ""}`} onClick={() => { setSelected(c.jid); setFocusPk(null); }}>
+              <Avatar name={c.name} group={c.is_group} />
+              <span className="chat-main">
+                <span className="chat-top">
+                  <span className="chat-name">{c.name}</span>
+                  <span className="chat-time">{listTime(c.last_ts)}</span>
+                </span>
+                <span className="chat-bottom">
+                  <span className="chat-preview">{previewText(c.preview)}</span>
+                  {!c.allowed && <span className="hidden-mark" title="Oculto para la IA"><Icon name="eyeOff" size={14} /></span>}
+                  {c.unread > 0 && <span className="badge">{c.unread > 99 ? "99+" : c.unread}</span>}
+                </span>
+              </span>
+            </button>
+          ))}
+          {hits.length > 0 && <h2 className="list-title">Mensajes</h2>}
+          {hits.map((m) => (
+            <button key={`h${m.pk}`} className="chat hit" onClick={() => { setSelected(m.chat_jid); setFocusPk(m.pk); }}>
+              <span className="chat-main">
+                <span className="chat-top">
+                  <span className="chat-name">{m.chat_name}</span>
+                  <span className="chat-time">{listTime(m.ts)}</span>
+                </span>
+                <span className="chat-preview two">{previewText(m)}</span>
+              </span>
+            </button>
+          ))}
+          {chats.length === 0 && hits.length === 0 && <p className="list-empty">Nada coincide con «{query}».</p>}
+          {empty && ov.linked && <p className="list-empty">Sincronizando tu historial. Los chats irán apareciendo en unos minutos.</p>}
+        </nav>
+        <footer className="sidebar-foot">
+          <span className={`dot ${ov.connection === "connected" ? "on" : ov.connection === "offline" || ov.connection === "needs_link" ? "off" : "idle"}`} />
+          <span className="foot-label">{connLabel[ov.connection]}</span>
+          {ov.connection === "needs_link" && <button className="link" onClick={() => call("start_link").then(refresh)}>Vincular</button>}
+        </footer>
+      </aside>
+
+      {current ? (
+        <Conversation key={current.jid} chat={current} focusPk={focusPk} version={version} onToggle={toggle} />
+      ) : (
+        <section className="conversation blank">
+          <header className="toolbar" data-tauri-drag-region />
+          <div className="blank-body">
+            <h1>Elige un chat para leerlo</h1>
+            <p>{ov.stats.messages.toLocaleString("es")} mensajes de {ov.stats.chats.toLocaleString("es")} chats guardados en este equipo.</p>
+          </div>
+        </section>
+      )}
+
+      <div className="global-actions">
+        <button className="icon-btn" title="Actividad de la IA" aria-label="Actividad de la IA" onClick={() => setSheet("activity")}><Icon name="clock" size={18} /></button>
+        <button className="btn tinted" onClick={() => setSheet("connect")}>Conectar una IA</button>
+      </div>
+
+      {sheet === "connect" && <ConnectSheet ov={ov} onClose={() => setSheet(null)} onDownload={() => call("download_model").then(refresh)} />}
+      {sheet === "activity" && <ActivitySheet onClose={() => setSheet(null)} />}
+      {toast && <div className="toast" role="status">{toast}</div>}
+    </div>
+  );
+}

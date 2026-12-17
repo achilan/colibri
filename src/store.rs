@@ -1,0 +1,777 @@
+//! Almacén local: SQLite en modo WAL con búsqueda de texto (FTS5).
+//!
+//! El daemon es quien escribe mensajes; el servidor MCP lee (y solo anota el
+//! registro de accesos y las transcripciones pedidas a mano).
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
+use std::path::Path;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS chats (
+    jid      TEXT PRIMARY KEY,
+    name     TEXT,
+    is_group INTEGER NOT NULL DEFAULT 0,
+    last_ts  INTEGER NOT NULL DEFAULT 0,
+    unread   INTEGER NOT NULL DEFAULT 0,
+    allowed  INTEGER NOT NULL DEFAULT 1,
+    source   TEXT NOT NULL DEFAULT 'whatsapp'
+);
+CREATE TABLE IF NOT EXISTS contacts (
+    jid       TEXT PRIMARY KEY,
+    name      TEXT,
+    push_name TEXT
+);
+CREATE TABLE IF NOT EXISTS jid_alias (
+    alias TEXT PRIMARY KEY,
+    jid   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+    pk          INTEGER PRIMARY KEY,
+    id          TEXT NOT NULL,
+    chat_jid    TEXT NOT NULL,
+    sender_jid  TEXT,
+    sender_name TEXT,
+    from_me     INTEGER NOT NULL DEFAULT 0,
+    ts          INTEGER NOT NULL,
+    kind        TEXT NOT NULL,
+    text        TEXT,
+    quoted_id   TEXT,
+    UNIQUE (chat_jid, id)
+);
+CREATE INDEX IF NOT EXISTS messages_chat_ts ON messages (chat_jid, ts, pk);
+CREATE INDEX IF NOT EXISTS messages_ts ON messages (ts);
+CREATE TABLE IF NOT EXISTS media (
+    message_pk      INTEGER PRIMARY KEY,
+    mime            TEXT,
+    duration_s      INTEGER,
+    path            TEXT,
+    -- pending | downloaded | transcribed | skipped | failed
+    state           TEXT NOT NULL,
+    priority        INTEGER NOT NULL DEFAULT 0,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    error           TEXT,
+    direct_path     TEXT,
+    media_key       BLOB,
+    file_enc_sha256 BLOB,
+    file_sha256     BLOB,
+    file_length     INTEGER
+);
+CREATE INDEX IF NOT EXISTS media_state ON media (state, priority);
+CREATE TABLE IF NOT EXISTS transcripts (
+    message_pk INTEGER PRIMARY KEY,
+    text       TEXT NOT NULL,
+    lang       TEXT,
+    model      TEXT,
+    created_ts INTEGER NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
+    USING fts5 (body, tokenize = 'unicode61 remove_diacritics 2');
+CREATE TABLE IF NOT EXISTS access_log (
+    ts         INTEGER NOT NULL,
+    client     TEXT,
+    tool       TEXT NOT NULL,
+    chat_jid   TEXT,
+    n_messages INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"#;
+
+pub struct Store {
+    conn: Connection,
+    /// La app del dueño ve también los chats ocultos a la IA; el MCP nunca.
+    pub see_blocked: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Chat {
+    pub jid: String,
+    pub name: String,
+    pub is_group: bool,
+    pub last_ts: i64,
+    pub unread: i64,
+    pub allowed: bool,
+    pub n_messages: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Msg {
+    pub pk: i64,
+    pub chat_jid: String,
+    pub chat_name: String,
+    pub is_group: bool,
+    pub sender: String,
+    pub from_me: bool,
+    pub ts: i64,
+    pub kind: String,
+    pub text: Option<String>,
+    pub duration_s: Option<i64>,
+    pub media_state: Option<String>,
+    pub transcript: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NewMessage {
+    pub id: String,
+    pub chat_jid: String,
+    pub is_group: bool,
+    pub sender_jid: Option<String>,
+    pub sender_name: Option<String>,
+    pub from_me: bool,
+    pub ts: i64,
+    pub kind: String,
+    pub text: Option<String>,
+    pub quoted_id: Option<String>,
+    /// Llegó en vivo (cuenta para "no leídos"), no del historial.
+    pub live: bool,
+    pub source: &'static str,
+    pub media: Option<NewMedia>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NewMedia {
+    pub mime: Option<String>,
+    pub duration_s: Option<i64>,
+    pub path: Option<String>,
+    pub state: &'static str,
+    pub direct_path: Option<String>,
+    pub media_key: Option<Vec<u8>>,
+    pub file_enc_sha256: Option<Vec<u8>>,
+    pub file_sha256: Option<Vec<u8>>,
+    pub file_length: Option<i64>,
+}
+
+/// Audio pendiente de bajar desde WhatsApp.
+#[derive(Debug, Clone)]
+pub struct DownloadJob {
+    pub pk: i64,
+    pub chat_jid: String,
+    pub msg_id: String,
+    pub mime: Option<String>,
+    pub direct_path: Option<String>,
+    pub media_key: Option<Vec<u8>>,
+    pub file_enc_sha256: Option<Vec<u8>>,
+    pub file_sha256: Option<Vec<u8>>,
+    pub file_length: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct Stats {
+    pub chats: i64,
+    pub messages: i64,
+    pub audios: i64,
+    pub transcribed: i64,
+    pub to_download: i64,
+    pub to_transcribe: i64,
+    pub failed: i64,
+    pub first_ts: Option<i64>,
+    pub last_ts: Option<i64>,
+}
+
+const MSG_SELECT: &str = "
+SELECT m.pk, m.chat_jid,
+       COALESCE(NULLIF(ch.name, ''), NULLIF(cc.name, ''), NULLIF(cc.push_name, ''), ch.jid),
+       ch.is_group,
+       COALESCE(NULLIF(c.name, ''), NULLIF(m.sender_name, ''), NULLIF(c.push_name, ''), m.sender_jid, ''),
+       m.from_me, m.ts, m.kind, m.text, md.duration_s, md.state, t.text
+FROM messages m
+JOIN chats ch ON ch.jid = m.chat_jid
+LEFT JOIN contacts cc ON cc.jid = ch.jid
+LEFT JOIN contacts c ON c.jid = m.sender_jid
+LEFT JOIN media md ON md.message_pk = m.pk
+LEFT JOIN transcripts t ON t.message_pk = m.pk
+WHERE ch.allowed = 1";
+
+const CHAT_SELECT: &str = "
+SELECT ch.jid,
+       COALESCE(NULLIF(ch.name, ''), NULLIF(cc.name, ''), NULLIF(cc.push_name, ''), ch.jid) AS shown,
+       ch.is_group, ch.last_ts, ch.unread, ch.allowed,
+       (SELECT COUNT(*) FROM messages m WHERE m.chat_jid = ch.jid)
+FROM chats ch
+LEFT JOIN contacts cc ON cc.jid = ch.jid";
+
+/// Sin nombre conocido, un número se lee mejor que un identificador interno.
+fn pretty(name: String) -> String {
+    match name.split_once('@') {
+        Some((user, "s.whatsapp.net")) if !user.is_empty() && user.chars().all(|c| c.is_ascii_digit()) => {
+            format!("+{user}")
+        }
+        _ => name,
+    }
+}
+
+fn row_to_msg(r: &rusqlite::Row<'_>) -> rusqlite::Result<Msg> {
+    Ok(Msg {
+        pk: r.get(0)?,
+        chat_jid: r.get(1)?,
+        chat_name: pretty(r.get(2)?),
+        is_group: r.get::<_, i64>(3)? != 0,
+        sender: pretty(r.get(4)?),
+        from_me: r.get::<_, i64>(5)? != 0,
+        ts: r.get(6)?,
+        kind: r.get(7)?,
+        text: r.get(8)?,
+        duration_s: r.get(9)?,
+        media_state: r.get(10)?,
+        transcript: r.get(11)?,
+    })
+}
+
+fn row_to_chat(r: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
+    Ok(Chat {
+        jid: r.get(0)?,
+        name: pretty(r.get(1)?),
+        is_group: r.get::<_, i64>(2)? != 0,
+        last_ts: r.get(3)?,
+        unread: r.get(4)?,
+        allowed: r.get::<_, i64>(5)? != 0,
+        n_messages: r.get(6)?,
+    })
+}
+
+/// Convierte texto libre en una consulta FTS5 segura: cada palabra entre
+/// comillas, todas obligatorias.
+fn fts_query(q: &str) -> String {
+    q.split_whitespace()
+        .map(|t| t.replace('"', ""))
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn like(q: &str) -> String {
+    format!("%{}%", q.replace('%', "").replace('_', " ").trim())
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path).with_context(|| format!("abriendo {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.execute_batch(SCHEMA).context("creando el esquema")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(Self { conn, see_blocked: false })
+    }
+
+    // ── Identidades ───────────────────────────────────────────────────────
+
+    /// JID canónico: WhatsApp usa a veces un identificador oculto (`@lid`) y a
+    /// veces el número; guardamos todo bajo el número cuando lo conocemos.
+    pub fn canon(&self, jid: &str) -> String {
+        self.conn
+            .query_row("SELECT jid FROM jid_alias WHERE alias = ?1", [jid], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| jid.to_string())
+    }
+
+    /// Aprende que `alias` y `jid` son la misma persona y fusiona lo guardado.
+    pub fn learn_alias(&mut self, alias: &str, jid: &str) -> Result<()> {
+        if alias == jid || alias.is_empty() || jid.is_empty() {
+            return Ok(());
+        }
+        let known: Option<String> = self
+            .conn
+            .query_row("SELECT jid FROM jid_alias WHERE alias = ?1", [alias], |r| r.get(0))
+            .optional()?;
+        if known.as_deref() == Some(jid) {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO jid_alias (alias, jid) VALUES (?1, ?2)
+             ON CONFLICT (alias) DO UPDATE SET jid = excluded.jid",
+            [alias, jid],
+        )?;
+        // Chat: crea el destino con los datos del alias y mueve los mensajes.
+        tx.execute(
+            "INSERT INTO chats (jid, name, is_group, last_ts, unread, allowed, source)
+             SELECT ?2, name, is_group, last_ts, unread, allowed, source FROM chats WHERE jid = ?1
+             ON CONFLICT (jid) DO UPDATE SET
+                 name = COALESCE(NULLIF(chats.name, ''), excluded.name),
+                 last_ts = MAX(chats.last_ts, excluded.last_ts),
+                 unread = MAX(chats.unread, excluded.unread),
+                 allowed = MIN(chats.allowed, excluded.allowed)",
+            [alias, jid],
+        )?;
+        tx.execute("UPDATE OR IGNORE messages SET chat_jid = ?2 WHERE chat_jid = ?1", [alias, jid])?;
+        // Lo que no se pudo mover ya existía en el destino: es un duplicado.
+        for table in ["media", "transcripts"] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE message_pk IN (SELECT pk FROM messages WHERE chat_jid = ?1)"
+                ),
+                [alias],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM messages_fts WHERE rowid IN (SELECT pk FROM messages WHERE chat_jid = ?1)",
+            [alias],
+        )?;
+        tx.execute("DELETE FROM messages WHERE chat_jid = ?1", [alias])?;
+        tx.execute("DELETE FROM chats WHERE jid = ?1", [alias])?;
+        tx.execute("UPDATE messages SET sender_jid = ?2 WHERE sender_jid = ?1", [alias, jid])?;
+        tx.execute(
+            "INSERT INTO contacts (jid, name, push_name)
+             SELECT ?2, name, push_name FROM contacts WHERE jid = ?1
+             ON CONFLICT (jid) DO UPDATE SET
+                 name = COALESCE(NULLIF(contacts.name, ''), excluded.name),
+                 push_name = COALESCE(NULLIF(contacts.push_name, ''), excluded.push_name)",
+            [alias, jid],
+        )?;
+        tx.execute("DELETE FROM contacts WHERE jid = ?1", [alias])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_chat(
+        &self,
+        jid: &str,
+        name: Option<&str>,
+        is_group: bool,
+        unread: Option<i64>,
+        source: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO chats (jid, name, is_group, unread, source) VALUES (?1, ?2, ?3, COALESCE(?4, 0), ?5)
+             ON CONFLICT (jid) DO UPDATE SET
+                 name = COALESCE(NULLIF(excluded.name, ''), chats.name),
+                 is_group = MAX(chats.is_group, excluded.is_group),
+                 unread = COALESCE(?4, chats.unread)",
+            params![jid, name, is_group as i64, unread, source],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_unread(&self, jid: &str, unread: i64) -> Result<()> {
+        self.conn
+            .execute("UPDATE chats SET unread = ?2 WHERE jid = ?1", params![jid, unread])?;
+        Ok(())
+    }
+
+    pub fn upsert_contact(&self, jid: &str, name: Option<&str>, push_name: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO contacts (jid, name, push_name) VALUES (?1, ?2, ?3)
+             ON CONFLICT (jid) DO UPDATE SET
+                 name = COALESCE(NULLIF(excluded.name, ''), contacts.name),
+                 push_name = COALESCE(NULLIF(excluded.push_name, ''), contacts.push_name)",
+            params![jid, name, push_name],
+        )?;
+        Ok(())
+    }
+
+    // ── Escritura de mensajes ─────────────────────────────────────────────
+
+    fn insert_one(conn: &Connection, m: &NewMessage) -> Result<Option<i64>> {
+        conn.execute(
+            "INSERT INTO chats (jid, is_group, last_ts, source) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (jid) DO UPDATE SET
+                 last_ts = MAX(chats.last_ts, excluded.last_ts),
+                 is_group = MAX(chats.is_group, excluded.is_group)",
+            params![m.chat_jid, m.is_group as i64, m.ts, m.source],
+        )?;
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO messages
+                 (id, chat_jid, sender_jid, sender_name, from_me, ts, kind, text, quoted_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                m.id,
+                m.chat_jid,
+                m.sender_jid,
+                m.sender_name,
+                m.from_me as i64,
+                m.ts,
+                m.kind,
+                m.text,
+                m.quoted_id
+            ],
+        )?;
+        if inserted == 0 {
+            return Ok(None);
+        }
+        let pk = conn.last_insert_rowid();
+        if let Some(text) = m.text.as_deref().filter(|t| !t.trim().is_empty()) {
+            conn.execute("INSERT INTO messages_fts (rowid, body) VALUES (?1, ?2)", params![pk, text])?;
+        }
+        if let Some(md) = &m.media {
+            conn.execute(
+                "INSERT OR REPLACE INTO media
+                     (message_pk, mime, duration_s, path, state, direct_path, media_key,
+                      file_enc_sha256, file_sha256, file_length)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    pk,
+                    md.mime,
+                    md.duration_s,
+                    md.path,
+                    md.state,
+                    md.direct_path,
+                    md.media_key,
+                    md.file_enc_sha256,
+                    md.file_sha256,
+                    md.file_length
+                ],
+            )?;
+        }
+        if m.live {
+            if m.from_me {
+                // Si respondiste, ya lo viste.
+                conn.execute("UPDATE chats SET unread = 0 WHERE jid = ?1", [&m.chat_jid])?;
+            } else {
+                conn.execute("UPDATE chats SET unread = unread + 1 WHERE jid = ?1", [&m.chat_jid])?;
+            }
+        }
+        Ok(Some(pk))
+    }
+
+    /// Devuelve la clave interna si el mensaje era nuevo.
+    pub fn insert_message(&mut self, m: &NewMessage) -> Result<Option<i64>> {
+        let tx = self.conn.transaction()?;
+        let pk = Self::insert_one(&tx, m)?;
+        tx.commit()?;
+        Ok(pk)
+    }
+
+    /// Inserta en bloque (historial, importaciones). Devuelve cuántos eran nuevos.
+    pub fn insert_many(&mut self, items: &[NewMessage]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut new = 0;
+        for m in items {
+            if Self::insert_one(&tx, m)?.is_some() {
+                new += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(new)
+    }
+
+    // ── Lectura ───────────────────────────────────────────────────────────
+
+    fn msgs(&self, extra: &str, args: Vec<Value>) -> Result<Vec<Msg>> {
+        let base = if self.see_blocked { MSG_SELECT.replace("WHERE ch.allowed = 1", "WHERE 1 = 1") } else { MSG_SELECT.to_string() };
+        let sql = format!("{base} {extra}");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args), row_to_msg)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn list_chats(&self, query: Option<&str>, unread_only: bool, include_blocked: bool, limit: i64) -> Result<Vec<Chat>> {
+        let mut sql = format!("{CHAT_SELECT} WHERE 1 = 1");
+        let mut args: Vec<Value> = Vec::new();
+        if !include_blocked {
+            sql.push_str(" AND ch.allowed = 1");
+        }
+        if unread_only {
+            sql.push_str(" AND ch.unread > 0");
+        }
+        if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
+            sql.push_str(" AND (shown LIKE ? OR ch.jid LIKE ?)");
+            args.push(like(q).into());
+            args.push(like(q).into());
+        }
+        sql.push_str(" ORDER BY ch.last_ts DESC LIMIT ?");
+        args.push(limit.into());
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args), row_to_chat)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Busca un chat por JID exacto, nombre exacto o fragmento del nombre.
+    pub fn find_chats(&self, q: &str, include_blocked: bool) -> Result<Vec<Chat>> {
+        let q = q.trim();
+        let all = self.list_chats(Some(q), false, include_blocked, 50)?;
+        let exact: Vec<Chat> = all
+            .iter()
+            .filter(|c| c.jid == q || c.name.to_lowercase() == q.to_lowercase())
+            .cloned()
+            .collect();
+        Ok(if exact.is_empty() { all } else { exact })
+    }
+
+    /// Los `limit` mensajes más recientes del rango, en orden cronológico.
+    pub fn read_chat(
+        &self,
+        jid: &str,
+        since: Option<i64>,
+        until: Option<i64>,
+        before_pk: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<Msg>> {
+        let mut extra = String::from(" AND m.chat_jid = ?");
+        let mut args: Vec<Value> = vec![jid.to_string().into()];
+        if let Some(s) = since {
+            extra.push_str(" AND m.ts >= ?");
+            args.push(s.into());
+        }
+        if let Some(u) = until {
+            extra.push_str(" AND m.ts <= ?");
+            args.push(u.into());
+        }
+        if let Some(pk) = before_pk {
+            extra.push_str(
+                " AND (m.ts, m.pk) < (SELECT ts, pk FROM messages WHERE pk = ?)",
+            );
+            args.push(pk.into());
+        }
+        extra.push_str(" ORDER BY m.ts DESC, m.pk DESC LIMIT ?");
+        args.push(limit.into());
+        let mut v = self.msgs(&extra, args)?;
+        v.reverse();
+        Ok(v)
+    }
+
+    pub fn search(
+        &self,
+        query: &str,
+        chat_jid: Option<&str>,
+        sender: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<Msg>> {
+        let fts = fts_query(query);
+        if fts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut extra = String::from(
+            " AND m.pk IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)",
+        );
+        let mut args: Vec<Value> = vec![fts.into()];
+        if let Some(j) = chat_jid {
+            extra.push_str(" AND m.chat_jid = ?");
+            args.push(j.to_string().into());
+        }
+        if let Some(s) = sender.filter(|s| !s.trim().is_empty()) {
+            extra.push_str(
+                " AND COALESCE(NULLIF(c.name, ''), NULLIF(m.sender_name, ''), NULLIF(c.push_name, ''), m.sender_jid, '') LIKE ?",
+            );
+            args.push(like(s).into());
+        }
+        if let Some(s) = since {
+            extra.push_str(" AND m.ts >= ?");
+            args.push(s.into());
+        }
+        if let Some(u) = until {
+            extra.push_str(" AND m.ts <= ?");
+            args.push(u.into());
+        }
+        extra.push_str(" ORDER BY m.ts DESC, m.pk DESC LIMIT ?");
+        args.push(limit.into());
+        self.msgs(&extra, args)
+    }
+
+    /// El último mensaje de un chat, para la vista previa de la lista.
+    pub fn last_msg(&self, jid: &str) -> Option<Msg> {
+        self.read_chat(jid, None, None, None, 1).ok().and_then(|mut v| v.pop())
+    }
+
+    pub fn get_msg(&self, pk: i64) -> Result<Option<Msg>> {
+        Ok(self.msgs(" AND m.pk = ?", vec![pk.into()])?.into_iter().next())
+    }
+
+    /// El mensaje y sus vecinos en el mismo chat.
+    pub fn context(&self, pk: i64, before: i64, after: i64) -> Result<Vec<Msg>> {
+        let Some(center) = self.get_msg(pk)? else {
+            return Ok(Vec::new());
+        };
+        let mut prev = self.msgs(
+            " AND m.chat_jid = ? AND (m.ts, m.pk) < (?, ?) ORDER BY m.ts DESC, m.pk DESC LIMIT ?",
+            vec![center.chat_jid.clone().into(), center.ts.into(), pk.into(), before.into()],
+        )?;
+        prev.reverse();
+        let next = self.msgs(
+            " AND m.chat_jid = ? AND (m.ts, m.pk) > (?, ?) ORDER BY m.ts ASC, m.pk ASC LIMIT ?",
+            vec![center.chat_jid.clone().into(), center.ts.into(), pk.into(), after.into()],
+        )?;
+        prev.push(center);
+        prev.extend(next);
+        Ok(prev)
+    }
+
+    /// Todo lo llegado desde `since`, en orden cronológico (tope `limit`).
+    pub fn since(&self, since: i64, only_incoming: bool, limit: i64) -> Result<Vec<Msg>> {
+        let mut extra = String::from(" AND m.ts >= ?");
+        if only_incoming {
+            extra.push_str(" AND m.from_me = 0");
+        }
+        extra.push_str(" ORDER BY m.ts DESC, m.pk DESC LIMIT ?");
+        let mut v = self.msgs(&extra, vec![since.into(), limit.into()])?;
+        v.reverse();
+        Ok(v)
+    }
+
+    pub fn set_allowed(&self, jid: &str, allowed: bool) -> Result<()> {
+        self.conn
+            .execute("UPDATE chats SET allowed = ?2 WHERE jid = ?1", params![jid, allowed as i64])?;
+        Ok(())
+    }
+
+    // ── Audios ────────────────────────────────────────────────────────────
+
+    pub fn next_download(&self, max_attempts: i64) -> Result<Option<DownloadJob>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT md.message_pk, m.chat_jid, m.id, md.mime, md.direct_path, md.media_key,
+                        md.file_enc_sha256, md.file_sha256, md.file_length
+                 FROM media md JOIN messages m ON m.pk = md.message_pk
+                 WHERE md.state = 'pending' AND md.attempts < ?1
+                 ORDER BY md.priority DESC, m.ts DESC LIMIT 1",
+                [max_attempts],
+                |r| {
+                    Ok(DownloadJob {
+                        pk: r.get(0)?,
+                        chat_jid: r.get(1)?,
+                        msg_id: r.get(2)?,
+                        mime: r.get(3)?,
+                        direct_path: r.get(4)?,
+                        media_key: r.get(5)?,
+                        file_enc_sha256: r.get(6)?,
+                        file_sha256: r.get(7)?,
+                        file_length: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn media_downloaded(&self, pk: i64, path: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE media SET state = 'downloaded', path = ?2, error = NULL WHERE message_pk = ?1",
+            params![pk, path],
+        )?;
+        Ok(())
+    }
+
+    /// Anota un fallo; tras `max_attempts` queda como `failed`.
+    pub fn media_failed(&self, pk: i64, error: &str, max_attempts: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE media SET attempts = attempts + 1, error = ?2,
+                    state = CASE WHEN attempts + 1 >= ?3 THEN 'failed' ELSE state END
+             WHERE message_pk = ?1",
+            params![pk, error, max_attempts],
+        )?;
+        Ok(())
+    }
+
+    pub fn next_to_transcribe(&self) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT md.message_pk, md.path
+                 FROM media md JOIN messages m ON m.pk = md.message_pk
+                 WHERE md.state = 'downloaded' AND md.path IS NOT NULL AND md.attempts < 3
+                 ORDER BY md.priority DESC, m.ts DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// (estado, ruta) del audio de un mensaje.
+    pub fn media_info(&self, pk: i64) -> Result<Option<(String, Option<String>)>> {
+        Ok(self
+            .conn
+            .query_row("SELECT state, path FROM media WHERE message_pk = ?1", [pk], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?)
+    }
+
+    /// Pide que este audio pase al frente de la cola.
+    pub fn request_media(&self, pk: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE media SET priority = 1, attempts = 0,
+                    state = CASE WHEN state IN ('skipped', 'failed')
+                                 THEN CASE WHEN path IS NULL THEN 'pending' ELSE 'downloaded' END
+                                 ELSE state END
+             WHERE message_pk = ?1",
+            [pk],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_transcript(&mut self, pk: i64, text: &str, lang: &str, model: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO transcripts (message_pk, text, lang, model, created_ts)
+             VALUES (?1, ?2, ?3, ?4, strftime('%s', 'now'))",
+            params![pk, text, lang, model],
+        )?;
+        tx.execute("UPDATE media SET state = 'transcribed', error = NULL WHERE message_pk = ?1", [pk])?;
+        tx.execute("DELETE FROM messages_fts WHERE rowid = ?1", [pk])?;
+        tx.execute(
+            "INSERT INTO messages_fts (rowid, body)
+             SELECT pk, TRIM(COALESCE(text, '') || ' ' || ?2) FROM messages WHERE pk = ?1",
+            params![pk, text],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ── Varios ────────────────────────────────────────────────────────────
+
+    pub fn log_access(&self, client: &str, tool: &str, chat_jid: Option<&str>, n: usize) {
+        let _ = self.conn.execute(
+            "INSERT INTO access_log (ts, client, tool, chat_jid, n_messages)
+             VALUES (strftime('%s', 'now'), ?1, ?2, ?3, ?4)",
+            params![client, tool, chat_jid, n as i64],
+        );
+    }
+
+    pub fn recent_access(&self, limit: i64) -> Result<Vec<(i64, String, String, Option<String>, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.ts, COALESCE(a.client, ''), a.tool,
+                    COALESCE(NULLIF(ch.name, ''), a.chat_jid), a.n_messages
+             FROM access_log a LEFT JOIN chats ch ON ch.jid = a.chat_jid
+             ORDER BY a.rowid DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn meta_get(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn meta_set(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn stats(&self) -> Result<Stats> {
+        let one = |sql: &str| -> Result<i64> { Ok(self.conn.query_row(sql, [], |r| r.get(0))?) };
+        let (first_ts, last_ts) = self
+            .conn
+            .query_row("SELECT MIN(ts), MAX(ts) FROM messages", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(Stats {
+            chats: one("SELECT COUNT(*) FROM chats")?,
+            messages: one("SELECT COUNT(*) FROM messages")?,
+            audios: one("SELECT COUNT(*) FROM media")?,
+            transcribed: one("SELECT COUNT(*) FROM transcripts")?,
+            to_download: one("SELECT COUNT(*) FROM media WHERE state = 'pending'")?,
+            to_transcribe: one("SELECT COUNT(*) FROM media WHERE state = 'downloaded'")?,
+            failed: one("SELECT COUNT(*) FROM media WHERE state = 'failed'")?,
+            first_ts,
+            last_ts,
+        })
+    }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "colibri-app"
+version = "0.1.0"
+edition = "2024"
+description = "Colibrí: app de escritorio"
+license = "MIT"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+whisper = ["colibri/whisper"]
+
+[dependencies]
+colibri = { path = "../..", features = ["whatsapp"] }
+env_logger = "0.11"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }

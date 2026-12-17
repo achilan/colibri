@@ -1,0 +1,19 @@
+# Compilación
+/target/
+app/node_modules/
+app/dist/
+app/src-tauri/gen/
+
+# Datos locales: nunca al repositorio
+*.db
+*.db-shm
+*.db-wal
+/media/
+/models/
+*.bin
+.env
+
+# Herramientas
+.graphify/
+.claude/
+.DS_Store
