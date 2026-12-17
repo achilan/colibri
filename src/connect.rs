@@ -9,8 +9,19 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
-/// Nombre con el que Colibrí aparece dentro de la app de IA.
-pub const ENTRY: &str = "whatsapp";
+/// Nombre con el que Colibrí aparece dentro de la app de IA. Es el que el
+/// usuario dirá ("usa colibri"), así que debe coincidir con el de la app.
+pub const ENTRY: &str = "colibri";
+
+/// Nombre que usaban las primeras versiones; se migra al conectar.
+const LEGACY: &str = "whatsapp";
+
+/// ¿Esta entrada antigua es de Colibrí (y no otro servidor llamado igual)?
+fn is_ours(entry: &Value) -> bool {
+    let command = entry.get("command").and_then(Value::as_str).unwrap_or("");
+    let file = Path::new(command).file_name().and_then(|f| f.to_str()).unwrap_or("").to_lowercase();
+    file.starts_with("colibri") && entry.get("args").and_then(|a| a.get(0)).and_then(Value::as_str) == Some("mcp")
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AiApp {
@@ -67,8 +78,8 @@ fn read_config(path: &Path) -> Result<Map<String, Value>> {
 fn is_connected(path: &Path) -> bool {
     read_config(path)
         .ok()
-        .and_then(|c| c.get("mcpServers").and_then(|s| s.get(ENTRY)).cloned())
-        .is_some()
+        .and_then(|c| c.get("mcpServers").cloned())
+        .is_some_and(|s| s.get(ENTRY).is_some() || s.get(LEGACY).is_some_and(is_ours))
 }
 
 /// Las apps de IA que Colibrí sabe conectar, con su estado en este equipo.
@@ -108,6 +119,9 @@ pub fn connect_file(path: &Path, exe: &Path) -> Result<()> {
     let Value::Object(servers) = servers else {
         bail!("el archivo de configuración de la app no tiene el formato esperado; no lo he modificado");
     };
+    if servers.get(LEGACY).is_some_and(is_ours) {
+        servers.remove(LEGACY);
+    }
     servers.insert(ENTRY.to_string(), json!({ "command": exe, "args": ["mcp"] }));
     write_config(path, &config)
 }
@@ -116,7 +130,10 @@ pub fn connect_file(path: &Path, exe: &Path) -> Result<()> {
 pub fn disconnect_file(path: &Path) -> Result<()> {
     let mut config = read_config(path)?;
     let removed = match config.get_mut("mcpServers") {
-        Some(Value::Object(servers)) => servers.remove(ENTRY).is_some(),
+        Some(Value::Object(servers)) => {
+            let legacy = servers.get(LEGACY).is_some_and(is_ours) && servers.remove(LEGACY).is_some();
+            servers.remove(ENTRY).is_some() || legacy
+        }
         _ => false,
     };
     if removed { write_config(path, &config) } else { Ok(()) }
@@ -167,6 +184,28 @@ mod tests {
         assert!(v["mcpServers"].get(ENTRY).is_none());
         assert_eq!(v["mcpServers"]["otro"]["command"], "x");
         assert_eq!(v["theme"], "dark");
+    }
+
+    #[test]
+    fn migra_el_nombre_antiguo_sin_tocar_servidores_ajenos() {
+        let path = temp("migra");
+        std::fs::write(&path, r#"{"mcpServers":{"whatsapp":{"command":"/x/Colibrí.app/Contents/MacOS/colibri-app","args":["mcp"]}}}"#).unwrap();
+        assert!(is_connected(&path));
+        connect_file(&path, Path::new("/apps/colibri")).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(v["mcpServers"].get("whatsapp").is_none());
+        assert_eq!(v["mcpServers"][ENTRY]["command"], "/apps/colibri");
+
+        // Un servidor "whatsapp" de otro programa no es nuestro: se respeta.
+        std::fs::write(&path, r#"{"mcpServers":{"whatsapp":{"command":"/usr/bin/otro","args":["serve"]}}}"#).unwrap();
+        assert!(!is_connected(&path));
+        connect_file(&path, Path::new("/apps/colibri")).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["mcpServers"]["whatsapp"]["command"], "/usr/bin/otro");
+        disconnect_file(&path).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["mcpServers"]["whatsapp"]["command"], "/usr/bin/otro");
+        assert!(v["mcpServers"].get(ENTRY).is_none());
     }
 
     #[test]

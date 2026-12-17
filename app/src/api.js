@@ -86,7 +86,7 @@ function mock(cmd, args) {
         stats: { chats: 6, messages: 5405, audios: 214, transcribed: 190, to_download: 3, to_transcribe: 21, failed: 0 },
         whisper_compiled: true, ffmpeg: true, model: "large-v3-turbo-q5_0", model_present: demoState !== "sin_modelo",
         downloading_model: false, model_error: null,
-        mcp_config: JSON.stringify({ mcpServers: { whatsapp: { command: "/Applications/Colibrí.app/Contents/MacOS/colibri-app", args: ["mcp"] } } }, null, 2),
+        mcp_config: JSON.stringify({ mcpServers: { colibri: { command: "/Applications/Colibrí.app/Contents/MacOS/colibri-app", args: ["mcp"] } } }, null, 2),
         data_dir: "~/Library/Application Support/colibri",
         allow_send: demoPerms.send, allow_images: demoPerms.images, approve_in_chat: !!demoPerms.chat, connected_apps: demoApps.filter((a) => a.connected).map((a) => a.name), pending_drafts: demoDrafts.length,
       };

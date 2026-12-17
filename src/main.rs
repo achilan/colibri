@@ -96,6 +96,9 @@ enum Command {
     /// Conecta Colibrí a una app de IA (claude, cursor, lmstudio). Sin nombre, las lista.
     Connect {
         app: Option<String>,
+        /// Ejecutable que debe lanzar la app de IA (por defecto, este mismo).
+        #[arg(long)]
+        exe: Option<PathBuf>,
         /// Desconecta en vez de conectar.
         #[arg(long)]
         remove: bool,
@@ -266,12 +269,16 @@ fn main() -> Result<()> {
                 println!("{:<9} {:<10} {state}", a.id, a.name);
             }
         }
-        Command::Connect { app: Some(id), remove } => {
+        Command::Connect { app: Some(id), remove, exe } => {
             if remove {
                 let a = connect::disconnect(&id)?;
                 println!("{} ya no está conectada a Colibrí. {}", a.name, a.after);
             } else {
-                let a = connect::connect(&id, &std::env::current_exe()?)?;
+                let exe = match exe {
+                    Some(e) => e,
+                    None => std::env::current_exe()?,
+                };
+                let a = connect::connect(&id, &exe)?;
                 println!("{} conectada. {}", a.name, a.after);
             }
         }
@@ -280,7 +287,7 @@ fn main() -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "mcpServers": { "whatsapp": { "command": exe, "args": ["mcp"] } }
+                    "mcpServers": { "colibri": { "command": exe, "args": ["mcp"] } }
                 }))?
             );
         }

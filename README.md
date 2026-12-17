@@ -127,7 +127,7 @@ Un solo ejecutable hace de app de escritorio y, lanzado con el argumento `mcp`, 
 Para un cliente que Colibrí no conecte con un botón:
 
 ```json
-{ "mcpServers": { "whatsapp": { "command": "/Applications/Colibrí.app/Contents/MacOS/colibri-app", "args": ["mcp"] } } }
+{ "mcpServers": { "colibri": { "command": "/Applications/Colibrí.app/Contents/MacOS/colibri-app", "args": ["mcp"] } } }
 ```
 
 ## Compilar desde el código

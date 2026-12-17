@@ -86,7 +86,7 @@ fn overview(app: State<'_, App>) -> Result<Overview, String> {
     let model = audio::model_name(&store);
     let exe = std::env::current_exe().map_err(err)?;
     let mcp_config = serde_json::to_string_pretty(&serde_json::json!({
-        "mcpServers": { "whatsapp": { "command": exe, "args": ["mcp"] } }
+        "mcpServers": { "colibri": { "command": exe, "args": ["mcp"] } }
     }))
     .map_err(err)?;
     Ok(Overview {
