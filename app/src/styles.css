@@ -180,11 +180,11 @@ button:focus-visible, input:focus-visible { outline: 3px solid color-mix(in srgb
 /* ── Hojas ──────────────────────────────────────────────────────────── */
 
 .scrim { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.28); display: grid; place-items: center; padding: 28px; animation: fade 0.14s ease-out; z-index: 10; }
-.sheet { width: min(480px, 100%); max-height: 100%; display: flex; flex-direction: column; background: var(--sheet); border-radius: 13px; box-shadow: var(--shadow); animation: rise 0.2s cubic-bezier(0.2, 0.9, 0.3, 1); }
+.sheet { width: min(480px, 100%); max-height: calc(100vh - 56px); display: flex; flex-direction: column; background: var(--sheet); border-radius: 13px; box-shadow: var(--shadow); animation: rise 0.2s cubic-bezier(0.2, 0.9, 0.3, 1); }
 .sheet.wide { width: min(620px, 100%); }
 .sheet-head { flex: none; display: flex; align-items: center; justify-content: space-between; padding: 16px 20px 10px; }
 .sheet-head h2 { font-size: 17px; font-weight: 700; letter-spacing: -0.01em; }
-.sheet-body { overflow-y: auto; padding: 0 20px 22px; user-select: text; }
+.sheet-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 20px 22px; user-select: text; }
 .sheet-body h3 { font-size: 13px; font-weight: 600; margin: 22px 0 8px; }
 .lead { font-size: 13.5px; line-height: 1.45; color: var(--label); max-width: 62ch; }
 .hint { font-size: 12px; color: var(--secondary); line-height: 1.45; max-width: 68ch; }
@@ -271,3 +271,10 @@ button:focus-visible, input:focus-visible { outline: 3px solid color-mix(in srgb
 .update-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .update-text strong { font-size: 12.5px; font-weight: 600; }
 .update-text span { font-size: 11.5px; color: var(--secondary); }
+
+.foot-btn { text-align: left; border-radius: 5px; padding: 3px 5px; margin: -3px -5px; color: inherit; }
+.foot-btn:hover { background: var(--fill); color: var(--label); }
+.spaced { margin-top: 10px; }
+.sheet-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.btn.danger { background: var(--danger); color: #fff; font-weight: 600; }
+.btn.danger-soft { color: var(--danger); font-weight: 600; }

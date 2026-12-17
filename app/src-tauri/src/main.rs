@@ -30,6 +30,8 @@ struct App {
     update: Mutex<Option<UpdateInfo>>,
     updating: AtomicBool,
     update_error: Mutex<Option<String>>,
+    /// Pide al motor que desvincule este equipo de la cuenta de WhatsApp.
+    unlink: Arc<tokio::sync::Notify>,
     /// Pide al motor que cierre la conexión con WhatsApp en orden.
     shutdown: Arc<tokio::sync::Notify>,
     /// El motor avisa por aquí cuando ha terminado de cerrar.
@@ -305,6 +307,44 @@ fn disconnect_ai(id: String) -> Result<AiApp, String> {
     connect::disconnect(&id).map_err(|e| format!("{e:#}"))
 }
 
+/// Desvincula este equipo de WhatsApp y, si se pide, borra los chats guardados.
+#[tauri::command(async)]
+fn unlink_whatsapp(handle: tauri::AppHandle, delete_data: bool) -> Result<String, String> {
+    let app = handle.state::<App>();
+    let mut confirmed = true;
+    if app.engine_running.load(Ordering::Relaxed) {
+        {
+            let done = app.engine_done.1.lock().unwrap();
+            while done.try_recv().is_ok() {}
+            app.unlink.notify_one();
+            // El motor avisa a WhatsApp, cierra y borra la sesión local.
+            confirmed = done.recv_timeout(std::time::Duration::from_secs(25)).is_ok();
+        }
+    }
+    {
+        let mut store = app.store.lock().unwrap();
+        if linked(&store) {
+            // No había conexión (o no respondió): olvidamos la sesión igualmente.
+            wa::forget_session(&app.paths, &store);
+            confirmed = false;
+        }
+        if delete_data {
+            store.wipe().map_err(err)?;
+            let media = app.paths.media_dir();
+            let _ = std::fs::remove_dir_all(&media);
+            let _ = std::fs::create_dir_all(&media);
+        }
+    }
+    *app.qr_svg.lock().unwrap() = None;
+    *app.connection.lock().unwrap() = "needs_link";
+    let _ = handle.emit("colibri", WaEvent::Changed);
+    Ok(if confirmed {
+        "Equipo desvinculado de WhatsApp.".into()
+    } else {
+        "Sesión borrada en este equipo. Si «Colibrí» sigue en Dispositivos vinculados de tu teléfono, quítalo ahí.".into()
+    })
+}
+
 /// Arranca la conexión con WhatsApp. Si no hay sesión, emitirá un QR.
 #[tauri::command(async)]
 fn start_link(handle: tauri::AppHandle) -> Result<(), String> {
@@ -348,7 +388,8 @@ fn start_engine(handle: &tauri::AppHandle) {
             let store = Arc::new(Mutex::new(Store::open(&paths.db()).map_err(err)?));
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(err)?;
             let stop = handle.state::<App>().shutdown.clone();
-            rt.block_on(wa::run(paths, store, 30, false, notify, async move { stop.notified().await }))
+            let unlink = handle.state::<App>().unlink.clone();
+            rt.block_on(wa::run(paths, store, 30, false, notify, async move { stop.notified().await }, unlink))
                 .map_err(|e| format!("{e:#}"))
         })();
         if let Err(e) = result {
@@ -450,6 +491,7 @@ fn main() {
         update: Mutex::new(None),
         updating: AtomicBool::new(false),
         update_error: Mutex::new(None),
+        unlink: Arc::new(tokio::sync::Notify::new()),
         shutdown: Arc::new(tokio::sync::Notify::new()),
         engine_done: {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -557,6 +599,7 @@ fn main() {
             decide_draft,
             set_permission,
             install_update,
+            unlink_whatsapp,
             ai_apps,
             connect_ai,
             disconnect_ai,

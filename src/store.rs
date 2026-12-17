@@ -927,6 +927,20 @@ impl Store {
         Ok(())
     }
 
+    /// Borra todos los chats guardados. Se conservan los ajustes (permisos,
+    /// modelo elegido); la sesión de WhatsApp se gestiona aparte.
+    pub fn wipe(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for table in [
+            "messages_fts", "transcripts", "media", "messages", "chats", "contacts", "jid_alias", "outbox", "access_log",
+        ] {
+            tx.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+        tx.commit()?;
+        let _ = self.conn.execute_batch("VACUUM");
+        Ok(())
+    }
+
     pub fn stats(&self) -> Result<Stats> {
         let one = |sql: &str| -> Result<i64> { Ok(self.conn.query_row(sql, [], |r| r.get(0))?) };
         let (first_ts, last_ts) = self

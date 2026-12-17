@@ -84,6 +84,12 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         limit: i64,
     },
+    /// Desvincula este equipo de tu WhatsApp (desaparece de Dispositivos vinculados).
+    Unlink {
+        /// Borra también los chats y audios guardados en este equipo.
+        #[arg(long)]
+        delete_data: bool,
+    },
     /// Mensajes que la IA preparó y esperan tu decisión.
     Outbox,
     /// Aprueba un mensaje preparado: se enviará por WhatsApp.
@@ -148,9 +154,17 @@ fn main() -> Result<()> {
                     WaEvent::Changed => {}
                 });
                 let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-                rt.block_on(wa::run(paths, Arc::new(Mutex::new(store)), audio_days, true, notify, async {
-                    let _ = tokio::signal::ctrl_c().await;
-                }))?;
+                rt.block_on(wa::run(
+                    paths,
+                    Arc::new(Mutex::new(store)),
+                    audio_days,
+                    true,
+                    notify,
+                    async {
+                        let _ = tokio::signal::ctrl_c().await;
+                    },
+                    Arc::new(tokio::sync::Notify::new()),
+                ))?;
                 // La conexión ya se cerró en orden; evitamos el aborto de Whisper al salir.
                 colibri::exit_now(0);
             }
@@ -222,6 +236,49 @@ fn main() -> Result<()> {
                     n,
                     chat.unwrap_or_default()
                 );
+            }
+        }
+        Command::Unlink { delete_data } => {
+            #[cfg(feature = "whatsapp")]
+            {
+                use colibri::wa::{self, WaEvent};
+                let was_linked = store.meta_get("wa_jid").is_some_and(|v| !v.is_empty());
+                let media = paths.media_dir();
+                if was_linked {
+                    let unlink = Arc::new(tokio::sync::Notify::new());
+                    let trigger = unlink.clone();
+                    // En cuanto haya conexión, pedimos la desvinculación.
+                    let notify: wa::Notify = Arc::new(move |event| {
+                        if matches!(event, WaEvent::Connected) {
+                            trigger.notify_one();
+                        }
+                    });
+                    let shared = Arc::new(Mutex::new(Store::open(&paths.db())?));
+                    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+                    let p = paths.clone();
+                    rt.block_on(wa::run(p, shared.clone(), 0, false, notify, tokio::time::sleep(std::time::Duration::from_secs(40)), unlink))?;
+                    if shared.lock().unwrap().meta_get("wa_jid").is_some_and(|v| !v.is_empty()) {
+                        // No hubo conexión a tiempo: al menos olvidamos la sesión local.
+                        wa::forget_session(&paths, &shared.lock().unwrap());
+                        println!("No pude avisar a WhatsApp. Sesión local borrada; quita «Colibrí» a mano en tu teléfono, en Dispositivos vinculados.");
+                    } else {
+                        println!("Equipo desvinculado de WhatsApp.");
+                    }
+                } else {
+                    println!("Este equipo no estaba vinculado.");
+                }
+                if delete_data {
+                    store.wipe()?;
+                    let _ = std::fs::remove_dir_all(&media);
+                    let _ = std::fs::create_dir_all(&media);
+                    println!("Chats y audios guardados: borrados.");
+                }
+                colibri::exit_now(0);
+            }
+            #[cfg(not(feature = "whatsapp"))]
+            {
+                let _ = delete_data;
+                bail!("este binario se compiló sin la conexión a WhatsApp");
             }
         }
         Command::Outbox => {

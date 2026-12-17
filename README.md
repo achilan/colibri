@@ -80,6 +80,8 @@ Tres límites que conviene conocer:
 
 Colibrí no pide permisos de micrófono, cámara, contactos ni pantalla. Al cerrar la ventana sigue sincronizando desde la barra de menús.
 
+Para desvincular tu WhatsApp, pulsa el estado de conexión al pie de la barra lateral y elige **Desvincular WhatsApp**. Ahí mismo puedes borrar los chats guardados en el equipo.
+
 Colibrí comprueba sola si hay una versión nueva y la instala cuando pulsas **Actualizar**. Cada versión va firmada y la app rechaza cualquier paquete que no lo esté. Tus chats y tu vinculación se conservan.
 
 ## Cómo funciona
@@ -156,6 +158,7 @@ El motor también funciona sin interfaz (`cargo build --release --features whisp
 | `colibri connect [app]` | Conecta una app de IA; sin nombre, las lista |
 | `colibri status` · `chats` · `read <chat>` · `search <texto>` | Consultas rápidas |
 | `colibri block <chat>` · `allow <chat>` | Oculta o muestra un chat a la IA |
+| `colibri unlink [--delete-data]` | Desvincula este equipo de WhatsApp y, si quieres, borra los chats guardados |
 | `colibri outbox` · `approve <id>` · `reject <id>` | Borradores de la IA y tu decisión |
 | `colibri permit send\|images\|chat on\|off` | Permisos de la IA |
 | `colibri model` · `transcribe` · `log` | Modelo de Whisper, cola de audios y registro de actividad |

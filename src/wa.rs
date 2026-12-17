@@ -625,6 +625,8 @@ pub async fn run(
     transcribe: bool,
     notify: Notify,
     shutdown: impl Future<Output = ()>,
+    // Al avisar por aquí, este equipo se desvincula de la cuenta de WhatsApp.
+    unlink: Arc<tokio::sync::Notify>,
 ) -> Result<()> {
     let session = paths.session_db();
     let backend = SqliteStore::open(&session.to_string_lossy())
@@ -657,6 +659,7 @@ pub async fn run(
 
     let client = bot.client();
     let _ = store.lock().unwrap().outbox_recover();
+    let logout_client = client.clone();
     let sender = tokio::spawn(outbox_worker(ctx.clone(), client.clone()));
     let downloads = tokio::spawn(download_worker(ctx.clone(), client));
     let stop = Arc::new(AtomicBool::new(false));
@@ -677,6 +680,7 @@ pub async fn run(
     };
 
     let mut handle = bot.spawn();
+    let mut unlinked = false;
     tokio::pin!(shutdown);
     tokio::select! {
         _ = &mut handle => {}
@@ -684,7 +688,18 @@ pub async fn run(
             log::info!("cerrando la conexión con WhatsApp…");
             let _ = handle.shutdown().await;
         }
+        _ = unlink.notified() => {
+            log::info!("desvinculando este equipo de WhatsApp…");
+            // Pide a WhatsApp que quite este dispositivo de la cuenta.
+            let report = logout_client.logout().await;
+            if !matches!(report.deregistration, whatsapp_rust::DeregistrationOutcome::Confirmed) {
+                log::warn!("WhatsApp no confirmó la desvinculación; revisa Dispositivos vinculados en el teléfono");
+            }
+            let _ = handle.shutdown().await;
+            unlinked = true;
+        }
     }
+    drop(logout_client);
 
     ctx.stop.store(true, Ordering::Relaxed);
     stop.store(true, Ordering::Relaxed);
@@ -693,7 +708,23 @@ pub async fn run(
     heartbeat.abort();
     let _ = store.lock().unwrap().meta_set("daemon_heartbeat", "0");
     drop(transcriber);
+    if unlinked {
+        forget_session(&paths, &store.lock().unwrap());
+        notify(WaEvent::LoggedOut);
+    }
     Ok(())
+}
+
+/// Borra la sesión local de WhatsApp: la próxima vez habrá que escanear de nuevo.
+pub fn forget_session(paths: &Paths, store: &Store) {
+    let session = paths.session_db();
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = session.clone().into_os_string();
+        file.push(suffix);
+        let _ = std::fs::remove_file(file);
+    }
+    let _ = store.meta_set("wa_jid", "");
+    let _ = store.meta_set("daemon_heartbeat", "0");
 }
 
 /// Dibuja el código de vinculación como QR en la terminal.

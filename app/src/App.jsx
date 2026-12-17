@@ -366,6 +366,55 @@ function ConnectSheet({ ov, onClose, onDownload, onPermission, onApps }) {
   );
 }
 
+function WhatsAppSheet({ ov, onClose, onLink, onUnlinked }) {
+  const [wipe, setWipe] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState(null);
+  const unlink = async () => {
+    setBusy(true);
+    setFailure(null);
+    try {
+      onUnlinked(await call("unlink_whatsapp", { deleteData: wipe }));
+    } catch (e) {
+      setFailure(`No se pudo desvincular: ${e}`);
+      setBusy(false);
+    }
+  };
+  return (
+    <Sheet title="WhatsApp" onClose={onClose}>
+      <div className="setting">
+        <span className={`dot ${ov.connection === "connected" ? "on" : ov.linked ? "idle" : "off"}`} />
+        <p>{ov.linked ? `Este equipo está vinculado a tu WhatsApp. ${connLabel[ov.connection] ?? ""}.` : "Este equipo no está vinculado a ningún WhatsApp."}</p>
+        {!ov.linked && <button className="btn primary" onClick={onLink}>Vincular</button>}
+      </div>
+      <p className="hint spaced">{ov.stats.messages.toLocaleString("es")} mensajes de {ov.stats.chats.toLocaleString("es")} chats guardados en este equipo.</p>
+
+      <h3>{ov.linked ? "Desvincular este equipo" : "Chats guardados"}</h3>
+      <p className="hint">{ov.linked
+        ? "Colibrí dejará de recibir mensajes y desaparecerá de Dispositivos vinculados en tu teléfono. Podrás volver a vincularlo cuando quieras escaneando otro código."
+        : "Puedes borrar de este equipo los chats y audios que Colibrí guardó."}</p>
+      <div className="perms spaced">
+        <div className="perm">
+          <Switch checked={wipe} onChange={setWipe} label="Borrar también los chats guardados" />
+          <p className="hint">Elimina de este equipo los mensajes, audios y transcripciones. No borra nada de tu teléfono ni de WhatsApp.</p>
+        </div>
+      </div>
+      {failure && <p className="error">{failure}</p>}
+      <div className="sheet-actions">
+        {confirming ? (
+          <>
+            <button className="btn" onClick={() => setConfirming(false)} disabled={busy}>Cancelar</button>
+            <button className="btn danger" onClick={unlink} disabled={busy}>{busy ? "Desvinculando…" : wipe ? "Sí, desvincular y borrar" : "Sí, desvincular"}</button>
+          </>
+        ) : (
+          (ov.linked || wipe) && <button className="btn danger-soft" onClick={() => setConfirming(true)}>{ov.linked ? "Desvincular WhatsApp" : "Borrar los chats guardados"}</button>
+        )}
+      </div>
+    </Sheet>
+  );
+}
+
 const toolLabel = { read_chat: "Leyó un chat", search_messages: "Buscó en los mensajes", catch_up: "Revisó las novedades", list_chats: "Vio la lista de chats", get_context: "Leyó el contexto de un mensaje", transcribe: "Pidió una transcripción", status: "Consultó el estado" };
 
 function ActivitySheet({ onClose }) {
@@ -564,7 +613,7 @@ export default function App() {
         )}
         <footer className="sidebar-foot">
           <span className={`dot ${ov.connection === "connected" ? "on" : ov.connection === "offline" || ov.connection === "needs_link" ? "off" : "idle"}`} />
-          <span className="foot-label">{connLabel[ov.connection]}</span>
+          <button className="foot-label foot-btn" onClick={() => setSheet("whatsapp")} title="Ajustes de WhatsApp">{connLabel[ov.connection]}</button>
           {ov.connection === "needs_link" && <button className="link" onClick={() => call("start_link").then(refresh)}>Vincular</button>}
         </footer>
       </aside>
@@ -604,6 +653,14 @@ export default function App() {
       )}
       {sheet === "drafts" && <DraftsSheet onClose={() => { setSheet(null); refresh(); }} onChanged={(text) => { say(text); refresh(); }} />}
       {sheet === "activity" && <ActivitySheet onClose={() => setSheet(null)} />}
+      {sheet === "whatsapp" && (
+        <WhatsAppSheet
+          ov={ov}
+          onClose={() => setSheet(null)}
+          onLink={() => { setSheet(null); call("start_link").then(refresh); }}
+          onUnlinked={(text) => { setSheet(null); setSelected(null); say(text); refresh(); }}
+        />
+      )}
       {toast && <div className="toast" role="status">{toast}</div>}
     </div>
   );

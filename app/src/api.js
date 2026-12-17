@@ -112,6 +112,8 @@ function mock(cmd, args) {
     case "set_permission":
       demoPerms[args.what] = args.on;
       return null;
+    case "unlink_whatsapp":
+      return "Equipo desvinculado de WhatsApp.";
     case "ai_apps":
       return demoApps;
     case "connect_ai":
