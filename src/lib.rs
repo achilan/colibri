@@ -6,9 +6,11 @@
 #![recursion_limit = "512"]
 
 pub mod audio;
+pub mod connect;
 pub mod import;
 pub mod mcp;
 pub mod paths;
+pub mod redact;
 pub mod render;
 pub mod store;
 pub mod timefmt;

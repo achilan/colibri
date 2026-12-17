@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use colibri::paths::Paths;
 use colibri::store::{self, Store};
-use colibri::{audio, import, mcp, render, status_text, timefmt};
+use colibri::{audio, connect, import, mcp, render, status_text, timefmt};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -83,6 +83,21 @@ enum Command {
     Log {
         #[arg(long, default_value_t = 30)]
         limit: i64,
+    },
+    /// Mensajes que la IA preparó y esperan tu decisión.
+    Outbox,
+    /// Aprueba un mensaje preparado: se enviará por WhatsApp.
+    Approve { id: i64 },
+    /// Descarta un mensaje preparado.
+    Reject { id: i64 },
+    /// Permisos de la IA: `colibri permit send on`, `colibri permit images off`.
+    Permit { what: String, state: String },
+    /// Conecta Colibrí a una app de IA (claude, cursor, lmstudio). Sin nombre, las lista.
+    Connect {
+        app: Option<String>,
+        /// Desconecta en vez de conectar.
+        #[arg(long)]
+        remove: bool,
     },
     /// Imprime la configuración MCP para pegar en tu cliente de IA.
     McpConfig,
@@ -201,6 +216,59 @@ fn main() -> Result<()> {
                     n,
                     chat.unwrap_or_default()
                 );
+            }
+        }
+        Command::Outbox => {
+            println!(
+                "La IA {} preparar mensajes y {} ver fotos.",
+                if store.flag("allow_send") { "puede" } else { "no puede" },
+                if store.flag("allow_images") { "puede" } else { "no puede" }
+            );
+            for d in store.outbox_list(false, 30)? {
+                println!("{:>4}  {:<9} {:<22} {}", d.id, d.state, d.chat_name, d.text.replace('\n', " "));
+            }
+        }
+        Command::Approve { id } => {
+            if store.outbox_decide(id, true)? {
+                println!("Aprobado. Se enviará en cuanto Colibrí esté conectado.");
+            } else {
+                println!("No hay ningún borrador {id} esperando.");
+            }
+        }
+        Command::Reject { id } => {
+            if store.outbox_decide(id, false)? {
+                println!("Descartado.");
+            } else {
+                println!("No hay ningún borrador {id} esperando.");
+            }
+        }
+        Command::Permit { what, state } => {
+            let key = match what.as_str() {
+                "send" | "enviar" => "allow_send",
+                "images" | "fotos" => "allow_images",
+                _ => bail!("permisos disponibles: send, images"),
+            };
+            let on = matches!(state.as_str(), "on" | "si" | "sí" | "1");
+            store.set_flag(key, on)?;
+            println!("{what}: {}", if on { "permitido" } else { "no permitido" });
+        }
+        Command::Connect { app: None, .. } => {
+            for a in connect::apps() {
+                let state = match (a.installed, a.connected) {
+                    (false, _) => "no instalada",
+                    (true, true) => "conectada",
+                    (true, false) => "lista para conectar",
+                };
+                println!("{:<9} {:<10} {state}", a.id, a.name);
+            }
+        }
+        Command::Connect { app: Some(id), remove } => {
+            if remove {
+                let a = connect::disconnect(&id)?;
+                println!("{} ya no está conectada a Colibrí. {}", a.name, a.after);
+            } else {
+                let a = connect::connect(&id, &std::env::current_exe()?)?;
+                println!("{} conectada. {}", a.name, a.after);
             }
         }
         Command::McpConfig => {

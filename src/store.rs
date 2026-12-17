@@ -74,6 +74,18 @@ CREATE TABLE IF NOT EXISTS access_log (
     chat_jid   TEXT,
     n_messages INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS outbox (
+    id         INTEGER PRIMARY KEY,
+    chat_jid   TEXT NOT NULL,
+    text       TEXT NOT NULL,
+    client     TEXT,
+    -- draft | approved | sending | sent | rejected | failed
+    state      TEXT NOT NULL DEFAULT 'draft',
+    created_ts INTEGER NOT NULL,
+    decided_ts INTEGER,
+    message_id TEXT,
+    error      TEXT
+);
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -144,10 +156,25 @@ pub struct NewMedia {
     pub file_length: Option<i64>,
 }
 
-/// Audio pendiente de bajar desde WhatsApp.
+/// Mensaje que la IA preparó y espera la decisión del usuario.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Draft {
+    pub id: i64,
+    pub chat_jid: String,
+    pub chat_name: String,
+    pub text: String,
+    pub client: String,
+    pub state: String,
+    pub created_ts: i64,
+    pub error: Option<String>,
+}
+
+/// Audio o imagen pendiente de bajar desde WhatsApp.
 #[derive(Debug, Clone)]
 pub struct DownloadJob {
     pub pk: i64,
+    /// "audio" o "image".
+    pub kind: String,
     pub chat_jid: String,
     pub msg_id: String,
     pub mime: Option<String>,
@@ -623,7 +650,7 @@ impl Store {
             .conn
             .query_row(
                 "SELECT md.message_pk, m.chat_jid, m.id, md.mime, md.direct_path, md.media_key,
-                        md.file_enc_sha256, md.file_sha256, md.file_length
+                        md.file_enc_sha256, md.file_sha256, md.file_length, m.kind
                  FROM media md JOIN messages m ON m.pk = md.message_pk
                  WHERE md.state = 'pending' AND md.attempts < ?1
                  ORDER BY md.priority DESC, m.ts DESC LIMIT 1",
@@ -639,6 +666,7 @@ impl Store {
                         file_enc_sha256: r.get(6)?,
                         file_sha256: r.get(7)?,
                         file_length: r.get(8)?,
+                        kind: r.get(9)?,
                     })
                 },
             )
@@ -671,6 +699,7 @@ impl Store {
                 "SELECT md.message_pk, md.path
                  FROM media md JOIN messages m ON m.pk = md.message_pk
                  WHERE md.state = 'downloaded' AND md.path IS NOT NULL AND md.attempts < 3
+                       AND m.kind = 'audio'
                  ORDER BY md.priority DESC, m.ts DESC LIMIT 1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -678,7 +707,7 @@ impl Store {
             .optional()?)
     }
 
-    /// (estado, ruta) del audio de un mensaje.
+    /// (estado, ruta) del audio o la imagen de un mensaje.
     pub fn media_info(&self, pk: i64) -> Result<Option<(String, Option<String>)>> {
         Ok(self
             .conn
@@ -686,6 +715,127 @@ impl Store {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .optional()?)
+    }
+
+    pub fn media_mime(&self, pk: i64) -> Option<String> {
+        self.conn
+            .query_row("SELECT mime FROM media WHERE message_pk = ?1", [pk], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
+    // ── Envíos con aprobación ─────────────────────────────────────────────
+
+    pub fn flag(&self, key: &str) -> bool {
+        self.meta_get(key).as_deref() == Some("1")
+    }
+
+    pub fn set_flag(&self, key: &str, on: bool) -> Result<()> {
+        self.meta_set(key, if on { "1" } else { "0" })
+    }
+
+    pub fn outbox_add(&self, chat_jid: &str, text: &str, client: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO outbox (chat_jid, text, client, created_ts) VALUES (?1, ?2, ?3, strftime('%s', 'now'))",
+            params![chat_jid, text, client],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn outbox_list(&self, only_drafts: bool, limit: i64) -> Result<Vec<Draft>> {
+        let filter = if only_drafts { "WHERE o.state = 'draft'" } else { "" };
+        let sql = format!(
+            "SELECT o.id, o.chat_jid,
+                    COALESCE(NULLIF(ch.name, ''), NULLIF(cc.name, ''), NULLIF(cc.push_name, ''), o.chat_jid),
+                    o.text, COALESCE(o.client, ''), o.state, o.created_ts, o.error
+             FROM outbox o
+             LEFT JOIN chats ch ON ch.jid = o.chat_jid
+             LEFT JOIN contacts cc ON cc.jid = o.chat_jid
+             {filter} ORDER BY o.id DESC LIMIT ?1"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([limit], |r| {
+            Ok(Draft {
+                id: r.get(0)?,
+                chat_jid: r.get(1)?,
+                chat_name: pretty(r.get(2)?),
+                text: r.get(3)?,
+                client: r.get(4)?,
+                state: r.get(5)?,
+                created_ts: r.get(6)?,
+                error: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn outbox_pending(&self) -> i64 {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM outbox WHERE state = 'draft'", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    /// Borradores creados en los últimos `secs` segundos (para poner un tope).
+    pub fn outbox_recent(&self, secs: i64) -> i64 {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE created_ts > strftime('%s', 'now') - ?1",
+                [secs],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+    }
+
+    /// El usuario aprueba o descarta un borrador. Devuelve si había algo que decidir.
+    pub fn outbox_decide(&self, id: i64, approve: bool) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE outbox SET state = ?2, decided_ts = strftime('%s', 'now') WHERE id = ?1 AND state = 'draft'",
+            params![id, if approve { "approved" } else { "rejected" }],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Toma el siguiente mensaje aprobado y lo marca como "enviando".
+    pub fn outbox_take_approved(&self) -> Result<Option<(i64, String, String)>> {
+        let next: Option<(i64, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, chat_jid, text FROM outbox WHERE state = 'approved' ORDER BY id LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((id, _, _)) = &next {
+            self.conn.execute("UPDATE outbox SET state = 'sending' WHERE id = ?1", [id])?;
+        }
+        Ok(next)
+    }
+
+    pub fn outbox_finish(&self, id: i64, result: std::result::Result<&str, &str>) -> Result<()> {
+        match result {
+            Ok(message_id) => self.conn.execute(
+                "UPDATE outbox SET state = 'sent', message_id = ?2, error = NULL WHERE id = ?1",
+                params![id, message_id],
+            )?,
+            Err(error) => self.conn.execute(
+                "UPDATE outbox SET state = 'failed', error = ?2 WHERE id = ?1",
+                params![id, error],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// Lo que quedó "enviando" al cerrarse la app no se reintenta solo: podría
+    /// haber salido ya, y un duplicado es peor que un aviso.
+    pub fn outbox_recover(&self) -> Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET state = 'failed', error = 'La app se cerró durante el envío; revisa el chat antes de reintentar.'
+             WHERE state = 'sending'",
+            [],
+        )?;
+        Ok(())
     }
 
     /// Pide que este audio pase al frente de la cola.
@@ -765,11 +915,11 @@ impl Store {
         Ok(Stats {
             chats: one("SELECT COUNT(*) FROM chats")?,
             messages: one("SELECT COUNT(*) FROM messages")?,
-            audios: one("SELECT COUNT(*) FROM media")?,
+            audios: one("SELECT COUNT(*) FROM media md JOIN messages m ON m.pk = md.message_pk WHERE m.kind = 'audio'")?,
             transcribed: one("SELECT COUNT(*) FROM transcripts")?,
-            to_download: one("SELECT COUNT(*) FROM media WHERE state = 'pending'")?,
-            to_transcribe: one("SELECT COUNT(*) FROM media WHERE state = 'downloaded'")?,
-            failed: one("SELECT COUNT(*) FROM media WHERE state = 'failed'")?,
+            to_download: one("SELECT COUNT(*) FROM media md JOIN messages m ON m.pk = md.message_pk WHERE m.kind = 'audio' AND md.state = 'pending'")?,
+            to_transcribe: one("SELECT COUNT(*) FROM media md JOIN messages m ON m.pk = md.message_pk WHERE m.kind = 'audio' AND md.state = 'downloaded'")?,
+            failed: one("SELECT COUNT(*) FROM media md JOIN messages m ON m.pk = md.message_pk WHERE m.kind = 'audio' AND md.state = 'failed'")?,
             first_ts,
             last_ts,
         })

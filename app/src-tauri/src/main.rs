@@ -5,12 +5,15 @@
 #![recursion_limit = "512"]
 
 use colibri::paths::Paths;
-use colibri::store::{Chat, Msg, Stats, Store};
+use colibri::store::{Chat, Draft, Msg, Stats, Store};
 use colibri::wa::{self, WaEvent};
+use colibri::connect::{self, AiApp};
 use colibri::{audio, import, mcp};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
 use tauri::{Emitter, Manager, State};
 
 struct App {
@@ -40,6 +43,9 @@ struct Overview {
     model_error: Option<String>,
     mcp_config: String,
     data_dir: String,
+    allow_send: bool,
+    allow_images: bool,
+    pending_drafts: i64,
 }
 
 #[derive(Serialize)]
@@ -89,6 +95,9 @@ fn overview(app: State<'_, App>) -> Result<Overview, String> {
         model_error: app.model_error.lock().unwrap().clone(),
         mcp_config,
         data_dir: app.paths.root.display().to_string(),
+        allow_send: store.flag("allow_send"),
+        allow_images: store.flag("allow_images"),
+        pending_drafts: store.outbox_pending(),
     })
 }
 
@@ -155,6 +164,45 @@ fn download_model(handle: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Mensajes que la IA preparó y esperan la decisión del usuario.
+#[tauri::command(async)]
+fn drafts(app: State<'_, App>) -> Result<Vec<Draft>, String> {
+    app.store.lock().unwrap().outbox_list(true, 50).map_err(err)
+}
+
+#[tauri::command(async)]
+fn decide_draft(app: State<'_, App>, id: i64, approve: bool) -> Result<bool, String> {
+    app.store.lock().unwrap().outbox_decide(id, approve).map_err(err)
+}
+
+/// Permisos de la IA: "send" (preparar mensajes) e "images" (ver fotos).
+#[tauri::command(async)]
+fn set_permission(app: State<'_, App>, what: String, on: bool) -> Result<(), String> {
+    let key = match what.as_str() {
+        "send" => "allow_send",
+        "images" => "allow_images",
+        _ => return Err("permiso desconocido".into()),
+    };
+    app.store.lock().unwrap().set_flag(key, on).map_err(err)
+}
+
+/// Apps de IA que Colibrí puede conectar con un clic.
+#[tauri::command(async)]
+fn ai_apps() -> Vec<AiApp> {
+    connect::apps()
+}
+
+#[tauri::command(async)]
+fn connect_ai(id: String) -> Result<AiApp, String> {
+    let exe = std::env::current_exe().map_err(err)?;
+    connect::connect(&id, &exe).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command(async)]
+fn disconnect_ai(id: String) -> Result<AiApp, String> {
+    connect::disconnect(&id).map_err(|e| format!("{e:#}"))
+}
+
 /// Arranca la conexión con WhatsApp. Si no hay sesión, emitirá un QR.
 #[tauri::command(async)]
 fn start_link(handle: tauri::AppHandle) -> Result<(), String> {
@@ -210,6 +258,52 @@ fn start_engine(handle: &tauri::AppHandle) {
     });
 }
 
+/// Trae la ventana al frente (y, en Mac, devuelve el icono al Dock).
+fn show_main(app: &tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+/// Esconde la ventana; Colibrí sigue sincronizando desde la barra de menús.
+fn hide_main(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    #[cfg(target_os = "macos")]
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+}
+
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Abrir Colibrí", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Salir de Colibrí", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &quit])?;
+    let mut tray = TrayIconBuilder::with_id("colibri")
+        .tooltip("Colibrí sigue sincronizando tus chats")
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_main(app),
+            "quit" => app.exit(0),
+            _ => {}
+        });
+    // En Mac, un icono monocromo que se adapta a la barra clara u oscura.
+    #[cfg(target_os = "macos")]
+    {
+        tray = tray.icon_templated(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,colibri=info,colibri_app=info"))
         .format_timestamp_secs()
@@ -244,8 +338,16 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
+        // Cerrar la ventana no detiene Colibrí: se queda en segundo plano.
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                hide_main(window.app_handle());
+            }
+        })
         .setup(move |app| {
             let handle = app.handle().clone();
+            build_tray(app)?;
             // Cola de transcripción: funciona aunque no haya conexión (chats importados).
             {
                 let store = Arc::new(Mutex::new(Store::open(&paths.db())?));
@@ -255,6 +357,22 @@ fn main() {
                 });
                 std::thread::spawn(move || {
                     wa::transcription_worker(store, paths, notify, Arc::new(AtomicBool::new(false)))
+                });
+            }
+            // Si la IA deja un mensaje por aprobar, la ventana vuelve al frente.
+            {
+                let h = handle.clone();
+                std::thread::spawn(move || {
+                    let mut last = 0;
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        let pending = h.state::<App>().store.lock().unwrap().outbox_pending();
+                        if pending > last {
+                            show_main(&h);
+                            let _ = h.emit("colibri", WaEvent::Changed);
+                        }
+                        last = pending;
+                    }
                 });
             }
             if was_linked {
@@ -271,8 +389,21 @@ fn main() {
             activity,
             import_chat,
             download_model,
+            drafts,
+            decide_draft,
+            set_permission,
+            ai_apps,
+            connect_ai,
+            disconnect_ai,
             start_link
         ])
-        .run(tauri::generate_context!())
-        .expect("no pude iniciar Colibrí");
+        .build(tauri::generate_context!())
+        .expect("no pude iniciar Colibrí")
+        .run(|_app, _event| {
+            // En Mac, pulsar el icono del Dock vuelve a mostrar la ventana.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                show_main(_app);
+            }
+        });
 }

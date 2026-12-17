@@ -77,6 +77,8 @@ struct Extracted {
     text: Option<String>,
     quoted: Option<String>,
     audio: Option<Box<wa::message::AudioMessage>>,
+    /// Las fotos no se bajan solas: solo si la IA pide ver una y está permitido.
+    image: Option<NewMedia>,
 }
 
 fn join_text(parts: &[Option<&str>]) -> Option<String> {
@@ -87,7 +89,7 @@ fn join_text(parts: &[Option<&str>]) -> Option<String> {
 /// Reduce un mensaje de WhatsApp a lo que guardamos: tipo, texto y audio.
 fn extract(msg: &wa::Message) -> Option<Extracted> {
     let base = msg.get_base_message();
-    let plain = |kind, text| Some(Extracted { kind, text, quoted: None, audio: None });
+    let plain = |kind, text| Some(Extracted { kind, text, quoted: None, audio: None, image: None });
 
     if let Some(text) = base.text_content() {
         let quoted = base
@@ -95,13 +97,30 @@ fn extract(msg: &wa::Message) -> Option<Extracted> {
             .as_option()
             .and_then(|e| e.context_info.as_option())
             .and_then(|c| c.stanza_id.as_ref().map(|s| s.to_string()));
-        return Some(Extracted { kind: "text", text: Some(text.to_string()), quoted, audio: None });
+        return Some(Extracted { kind: "text", text: Some(text.to_string()), quoted, audio: None, image: None });
     }
     if let Some(a) = base.audio_message.as_option() {
-        return Some(Extracted { kind: "audio", text: None, quoted: None, audio: Some(Box::new(a.clone())) });
+        return Some(Extracted { kind: "audio", text: None, quoted: None, audio: Some(Box::new(a.clone())), image: None });
     }
     if let Some(i) = base.image_message.as_option() {
-        return plain("image", i.caption.as_ref().map(|s| s.to_string()));
+        let image = NewMedia {
+            mime: i.mimetype.as_ref().map(|s| s.to_string()),
+            duration_s: None,
+            path: None,
+            state: "skipped",
+            direct_path: i.direct_path.as_ref().map(|s| s.to_string()),
+            media_key: i.media_key.as_ref().map(|b| b.to_vec()),
+            file_enc_sha256: i.file_enc_sha256.as_ref().map(|b| b.to_vec()),
+            file_sha256: i.file_sha256.as_ref().map(|b| b.to_vec()),
+            file_length: i.file_length.map(|n| n as i64),
+        };
+        return Some(Extracted {
+            kind: "image",
+            text: i.caption.as_ref().map(|s| s.to_string()),
+            quoted: None,
+            audio: None,
+            image: Some(image),
+        });
     }
     if let Some(v) = base.video_message.as_option().or(base.ptv_message.as_option()) {
         return plain("video", v.caption.as_ref().map(|s| s.to_string()));
@@ -150,6 +169,9 @@ fn audio_ext(mime: Option<&str>) -> &'static str {
         m if m.contains("mpeg") || m.contains("mp3") => "mp3",
         m if m.contains("wav") => "wav",
         m if m.contains("amr") => "amr",
+        m if m.contains("jpeg") || m.contains("jpg") => "jpg",
+        m if m.contains("png") => "png",
+        m if m.contains("webp") => "webp",
         _ => "bin",
     }
 }
@@ -211,7 +233,7 @@ async fn ingest_live(ctx: &Arc<Ctx>, client: &Arc<Client>, m: &InboundMessage) {
             quoted_id: x.quoted.clone(),
             live: true,
             source: "whatsapp",
-            media: x.audio.as_deref().map(|a| audio_media(a, "pending")),
+            media: x.audio.as_deref().map(|a| audio_media(a, "pending")).or_else(|| x.image.clone()),
         };
         match store.insert_message(&new) {
             Ok(pk) => (pk, chat, msg_id),
@@ -313,6 +335,7 @@ fn ingest_history(ctx: &Ctx, h: &wa::HistorySync) -> (usize, usize) {
                 let recent = ts >= audio_from && a.direct_path.is_some() && a.media_key.is_some();
                 audio_media(a, if recent { "pending" } else { "skipped" })
             });
+            let media = media.or_else(|| x.image.clone());
             batch.push(NewMessage {
                 id: id.to_string(),
                 chat_jid: chat.clone(),
@@ -475,7 +498,7 @@ impl Downloadable for JobRef<'_> {
         self.0.file_length.map(|n| n as u64)
     }
     fn app_info(&self) -> MediaType {
-        MediaType::Audio
+        if self.0.kind == "image" { MediaType::Image } else { MediaType::Audio }
     }
 }
 
@@ -508,6 +531,62 @@ async fn download_worker(ctx: Arc<Ctx>, client: Arc<Client>) {
         }
         // Ritmo tranquilo: no hay prisa y no queremos parecer un robot.
         tokio::time::sleep(Duration::from_millis(1200)).await;
+    }
+}
+
+/// Envía los mensajes que el usuario aprobó, de uno en uno y sin prisa.
+async fn outbox_worker(ctx: Arc<Ctx>, client: Arc<Client>) {
+    loop {
+        if ctx.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let job = if ctx.connected.load(Ordering::Relaxed) {
+            ctx.store.lock().unwrap().outbox_take_approved().ok().flatten()
+        } else {
+            None
+        };
+        let Some((id, chat, text)) = job else {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        };
+        let result = match chat.parse::<Jid>() {
+            Ok(jid) => client
+                .send_message(jid, wa::Message::text(text.clone()))
+                .await
+                .map(|sent| sent.message_id.to_string())
+                .map_err(|e| e.to_string()),
+            Err(_) => Err("destinatario no válido".to_string()),
+        };
+        {
+            let mut store = ctx.store.lock().unwrap();
+            match &result {
+                Ok(message_id) => {
+                    let _ = store.outbox_finish(id, Ok(message_id));
+                    let me = store.meta_get("wa_jid").filter(|v| v.contains('@'));
+                    // WhatsApp no nos devuelve lo que enviamos: lo anotamos aquí.
+                    let _ = store.insert_message(&NewMessage {
+                        id: message_id.clone(),
+                        chat_jid: chat.clone(),
+                        is_group: is_group(&chat),
+                        sender_jid: me,
+                        from_me: true,
+                        ts: timefmt::now(),
+                        kind: "text".into(),
+                        text: Some(text.clone()),
+                        live: true,
+                        source: "whatsapp",
+                        ..Default::default()
+                    });
+                    log::info!("mensaje aprobado enviado (borrador {id})");
+                }
+                Err(e) => {
+                    let _ = store.outbox_finish(id, Err(e));
+                    log::warn!("no se pudo enviar el borrador {id}: {e}");
+                }
+            }
+        }
+        (ctx.notify)(WaEvent::Changed);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
     }
 }
 
@@ -577,6 +656,8 @@ pub async fn run(
         .map_err(|e| anyhow::anyhow!("iniciando el cliente de WhatsApp: {e}"))?;
 
     let client = bot.client();
+    let _ = store.lock().unwrap().outbox_recover();
+    let sender = tokio::spawn(outbox_worker(ctx.clone(), client.clone()));
     let downloads = tokio::spawn(download_worker(ctx.clone(), client));
     let stop = Arc::new(AtomicBool::new(false));
     let transcriber = transcribe.then(|| {
@@ -608,6 +689,7 @@ pub async fn run(
     ctx.stop.store(true, Ordering::Relaxed);
     stop.store(true, Ordering::Relaxed);
     downloads.abort();
+    sender.abort();
     heartbeat.abort();
     let _ = store.lock().unwrap().meta_set("daemon_heartbeat", "0");
     drop(transcriber);

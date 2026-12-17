@@ -64,6 +64,17 @@ const demoMsgs = {
   ],
 };
 
+const demoPerms = { send: true, images: false };
+let demoDrafts = demoState === "borrador"
+  ? [{ id: 7, chat_jid: "a", chat_name: "Andrea Paz", text: "Hola Andrea, confirmo: nos vemos mañana a las 10 en el consultorio. Llevo los papeles.", client: "Claude", state: "draft", created_ts: now - 20, error: null }]
+  : [];
+
+const demoApps = [
+  { id: "claude", name: "Claude", after: "Cierra Claude por completo y vuelve a abrirlo.", installed: true, connected: false },
+  { id: "cursor", name: "Cursor", after: "Cierra Cursor y vuelve a abrirlo.", installed: true, connected: true },
+  { id: "lmstudio", name: "LM Studio", after: "Cierra LM Studio y vuelve a abrirlo. Con un modelo local, nada sale de tu equipo.", installed: false, connected: false },
+];
+
 function mock(cmd, args) {
   switch (cmd) {
     case "overview":
@@ -77,6 +88,7 @@ function mock(cmd, args) {
         downloading_model: false, model_error: null,
         mcp_config: JSON.stringify({ mcpServers: { whatsapp: { command: "/Applications/Colibrí.app/Contents/MacOS/colibri-app", args: ["mcp"] } } }, null, 2),
         data_dir: "~/Library/Application Support/colibri",
+        allow_send: demoPerms.send, allow_images: demoPerms.images, pending_drafts: demoDrafts.length,
       };
     case "list_chats": {
       if (demoState === "needs_link" || demoState === "waiting_scan") return [];
@@ -90,6 +102,22 @@ function mock(cmd, args) {
     case "search_messages": {
       const q = args.query.toLowerCase();
       return Object.values(demoMsgs).flat().filter((m) => ((m.text ?? "") + (m.transcript ?? "")).toLowerCase().includes(q));
+    }
+    case "drafts":
+      return demoDrafts;
+    case "decide_draft":
+      demoDrafts = demoDrafts.filter((d) => d.id !== args.id);
+      return true;
+    case "set_permission":
+      demoPerms[args.what] = args.on;
+      return null;
+    case "ai_apps":
+      return demoApps;
+    case "connect_ai":
+    case "disconnect_ai": {
+      const app = demoApps.find((a) => a.id === args.id);
+      app.connected = cmd === "connect_ai";
+      return { ...app };
     }
     case "activity":
       return [

@@ -227,8 +227,53 @@ function Sheet({ title, onClose, children, wide }) {
   );
 }
 
-function ConnectSheet({ ov, onClose, onDownload }) {
+function DraftsSheet({ onClose, onChanged }) {
+  const [list, setList] = useState(null);
+  const load = useCallback(() => call("drafts").then((d) => setList(d ?? [])), []);
+  useEffect(() => { load(); }, [load]);
+  const decide = async (d, approve) => {
+    await call("decide_draft", { id: d.id, approve });
+    const rest = list.filter((x) => x.id !== d.id);
+    setList(rest);
+    onChanged(approve ? `Enviando el mensaje a ${d.chat_name}…` : "Mensaje descartado.");
+    if (rest.length === 0) onClose();
+  };
+  return (
+    <Sheet title="Mensajes por aprobar" onClose={onClose}>
+      <p className="lead">Tu IA preparó estos mensajes. Nada se envía hasta que tú lo decidas.</p>
+      {list?.length === 0 && <p className="hint">No queda ninguno por revisar.</p>}
+      {list?.map((d) => (
+        <article key={d.id} className="draft">
+          <p className="draft-to">Para <strong>{d.chat_name}</strong></p>
+          <div className="bubble out"><p className="bubble-text">{d.text}</p></div>
+          <p className="hint">Preparado por {d.client || "tu IA"} a las {fmtTime.format(new Date(d.created_ts * 1000))}</p>
+          <div className="draft-actions">
+            <button className="btn" onClick={() => decide(d, false)}>Descartar</button>
+            <button className="btn primary" onClick={() => decide(d, true)}>Enviar</button>
+          </div>
+        </article>
+      ))}
+    </Sheet>
+  );
+}
+
+function ConnectSheet({ ov, onClose, onDownload, onPermission }) {
   const [copied, setCopied] = useState(false);
+  const [apps, setApps] = useState([]);
+  const [just, setJust] = useState(null);
+  const [failure, setFailure] = useState(null);
+  useEffect(() => { call("ai_apps").then((a) => setApps(a ?? [])); }, []);
+  const setConnected = async (app, on) => {
+    setFailure(null);
+    try {
+      const updated = await call(on ? "connect_ai" : "disconnect_ai", { id: app.id });
+      setApps((cur) => cur.map((a) => (a.id === app.id ? updated : a)));
+      setJust(on ? updated : null);
+    } catch (e) {
+      setFailure(`No se pudo conectar ${app.name}: ${e}`);
+    }
+  };
+  const sorted = [...apps].sort((a, b) => Number(b.installed) - Number(a.installed));
   const copy = async () => {
     await navigator.clipboard.writeText(ov.mcp_config);
     setCopied(true);
@@ -244,12 +289,52 @@ function ConnectSheet({ ov, onClose, onDownload }) {
 
   return (
     <Sheet title="Conectar una IA" onClose={onClose} wide>
-      <p className="lead">Copia esta configuración en tu cliente de IA: Claude Desktop, Cursor, LM Studio o cualquier otro compatible con MCP. La IA podrá leer y buscar en tus chats. No puede enviar mensajes.</p>
-      <div className="code">
-        <pre>{ov.mcp_config}</pre>
-        <button className="btn primary" onClick={copy}>{copied ? "Copiada" : "Copiar configuración"}</button>
-      </div>
+      <p className="lead">Elige la app con la que quieres preguntar por tus chats. Colibrí la deja lista por ti: no hay nada que copiar ni configurar. La IA podrá leer y buscar en tus chats, pero no enviar mensajes.</p>
+      <ul className="apps">
+        {sorted.map((a) => (
+          <li key={a.id} className={a.installed ? "" : "missing"}>
+            <span className="app-mark" aria-hidden="true">{a.name[0]}</span>
+            <span className="app-text">
+              <strong>{a.name}</strong>
+              <span>{!a.installed ? "No está instalada en este equipo" : a.connected ? "Conectada a tus chats" : "Lista para conectar"}</span>
+            </span>
+            {a.installed && (a.connected
+              ? <button className="btn" onClick={() => setConnected(a, false)}>Desconectar</button>
+              : <button className="btn primary" onClick={() => setConnected(a, true)}>Conectar</button>)}
+          </li>
+        ))}
+      </ul>
+      {just && (
+        <div className="callout" role="status">
+          <strong>{just.name} ya puede leer tus chats.</strong>
+          <p>{just.after} Después pregúntale, por ejemplo: «¿Qué me escribieron hoy por WhatsApp?»</p>
+        </div>
+      )}
+      {failure && <p className="error">{failure}</p>}
       <p className="hint">Lo que una IA en la nube lea de tus chats viaja a su proveedor. Con un modelo que corre en tu equipo, nada sale de aquí.</p>
+      <details className="manual">
+        <summary>Uso otra app</summary>
+        <p className="hint">Si tu app admite servidores MCP, pega esta configuración en sus ajustes.</p>
+        <div className="code">
+          <pre>{ov.mcp_config}</pre>
+          <button className="btn" onClick={copy}>{copied ? "Copiada" : "Copiar configuración"}</button>
+        </div>
+      </details>
+
+      <h3>Qué puede hacer la IA</h3>
+      <div className="perms">
+        <div className="perm">
+          <Switch checked={ov.allow_send} onChange={(v) => onPermission("send", v)} label="Preparar mensajes" />
+          <p className="hint">La IA puede dejar un mensaje listo, pero nunca lo envía: aparece aquí y sale solo cuando pulsas Enviar.</p>
+        </div>
+        <div className="perm">
+          <Switch checked={ov.allow_images} onChange={(v) => onPermission("images", v)} label="Ver fotos" />
+          <p className="hint">La IA puede pedir una foto concreta de un chat. Las fotos no se pueden filtrar: una imagen de una tarjeta o un documento se vería completa.</p>
+        </div>
+      </div>
+
+      <h3>Protección</h3>
+      <p className="hint">Colibrí oculta a la IA los números de tarjeta, códigos de seguridad, contraseñas y códigos de verificación que detecta en tus mensajes y notas de voz. Ninguna detección es perfecta: para conversaciones delicadas, apaga «Visible para la IA» en ese chat.</p>
 
       <h3>Notas de voz</h3>
       <div className="setting">
@@ -371,6 +456,14 @@ export default function App() {
 
   const say = (text) => { setToast(text); setTimeout(() => setToast(null), 4200); };
 
+  // Un borrador nuevo abre solo la hoja de revisión.
+  const seenDrafts = useRef(0);
+  useEffect(() => {
+    const n = ov?.pending_drafts ?? 0;
+    if (n > seenDrafts.current) setSheet("drafts");
+    seenDrafts.current = n;
+  }, [ov?.pending_drafts]);
+
   const importChat = async () => {
     const file = await pickChatFile();
     if (!file) return;
@@ -402,7 +495,7 @@ export default function App() {
   }
 
   return (
-    <div className="app">
+    <div className={`app${ov.pending_drafts > 0 ? " has-drafts" : ""}`}>
       <aside className="sidebar">
         <header className="sidebar-head" data-tauri-drag-region>
           <button className="icon-btn" title="Importar un chat exportado" aria-label="Importar un chat exportado" onClick={importChat}><Icon name="plus" size={18} /></button>
@@ -463,11 +556,22 @@ export default function App() {
       )}
 
       <div className="global-actions">
+        {ov.pending_drafts > 0 && (
+          <button className="btn attention" onClick={() => setSheet("drafts")}>{ov.pending_drafts === 1 ? "1 mensaje por aprobar" : `${ov.pending_drafts} mensajes por aprobar`}</button>
+        )}
         <button className="icon-btn" title="Actividad de la IA" aria-label="Actividad de la IA" onClick={() => setSheet("activity")}><Icon name="clock" size={18} /></button>
         <button className="btn tinted" onClick={() => setSheet("connect")}>Conectar una IA</button>
       </div>
 
-      {sheet === "connect" && <ConnectSheet ov={ov} onClose={() => setSheet(null)} onDownload={() => call("download_model").then(refresh)} />}
+      {sheet === "connect" && (
+        <ConnectSheet
+          ov={ov}
+          onClose={() => setSheet(null)}
+          onDownload={() => call("download_model").then(refresh)}
+          onPermission={(what, on) => call("set_permission", { what, on }).then(refresh)}
+        />
+      )}
+      {sheet === "drafts" && <DraftsSheet onClose={() => { setSheet(null); refresh(); }} onChanged={(text) => { say(text); refresh(); }} />}
       {sheet === "activity" && <ActivitySheet onClose={() => setSheet(null)} />}
       {toast && <div className="toast" role="status">{toast}</div>}
     </div>
