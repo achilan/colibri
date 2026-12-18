@@ -40,7 +40,8 @@ const demoChats = [
 
 const msg = (pk, chat, sender, from_me, ago, kind, text, extra = {}) => ({
   pk, chat_jid: chat.jid, chat_name: chat.name, is_group: chat.is_group, sender, from_me,
-  ts: now - ago * h, kind, text, duration_s: null, media_state: null, transcript: null, ...extra,
+  ts: now - ago * h, kind, text, duration_s: null, media_state: null, transcript: null,
+  edited: false, quoted_pk: null, quoted_kind: null, quoted_text: null, reactions: [], ...extra,
 });
 
 const demoMsgs = {
@@ -52,13 +53,19 @@ const demoMsgs = {
       duration_s: 48, media_state: "transcribed",
       transcript: "Oye, mejor nos vemos a las diez porque tengo que dejar a la niña en la escuela. La dirección del consultorio es avenida Kennedy doscientos quince.",
     }),
-    msg(5, demoChats[0], "", true, 4.8, "text", "Dale, a las 10.\nLlevo los papeles"),
+    msg(5, demoChats[0], "", true, 4.8, "text", "Dale, a las 10.\nLlevo los papeles", {
+      quoted_pk: 4, quoted_kind: "audio", quoted_text: "Oye, mejor nos vemos a las diez porque tengo que dejar a la niña en la escuela.",
+      edited: true, reactions: [{ emoji: "👍", who: "Andrea Paz", from_me: false }],
+    }),
     msg(6, demoChats[0], "Andrea Paz", false, 0.5, "image", "El plano del segundo piso"),
     msg(7, demoChats[0], "Andrea Paz", false, 0.4, "audio", null, { duration_s: 12, media_state: "downloaded" }),
   ],
   f: [
     msg(20, demoChats[1], "Mamá", false, 6, "text", "Mijo no te olvides del almuerzo del domingo"),
-    msg(21, demoChats[1], "Tío Raúl", false, 5.5, "text", "Yo llevo el postre"),
+    msg(21, demoChats[1], "Tío Raúl", false, 5.5, "text", "Yo llevo el postre", {
+      reactions: [{ emoji: "❤️", who: "Mamá", from_me: false }, { emoji: "❤️", who: "Tú", from_me: true }, { emoji: "😂", who: "Prima Sofi", from_me: false }],
+    }),
+    msg(24, demoChats[1], "Prima Sofi", false, 5.2, "deleted", null),
     msg(22, demoChats[1], "", true, 5, "text", "Listo, ahí estaré"),
     msg(23, demoChats[1], "Prima Sofi", false, 3, "audio", null, { duration_s: 95, media_state: "pending" }),
   ],

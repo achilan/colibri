@@ -79,23 +79,41 @@ function Switch({ checked, onChange, label }) {
   );
 }
 
-const kindLabel = { image: "Foto", video: "Video", document: "Documento", sticker: "Sticker", location: "Ubicación", contact: "Contacto", poll: "Encuesta", media: "Archivo", audio: "Nota de voz" };
+const kindLabel = { image: "Foto", video: "Video", document: "Documento", sticker: "Sticker", location: "Ubicación", contact: "Contacto", poll: "Encuesta", media: "Archivo", audio: "Nota de voz", deleted: "Mensaje eliminado" };
 const audioState = { pending: "Descargando…", downloaded: "Transcribiendo…", failed: "Audio no disponible", skipped: "Sin transcribir" };
 
 function previewText(m) {
   if (!m) return "";
   const who = m.from_me ? "Tú: " : m.is_group && m.sender ? `${m.sender.split(" ")[0]}: ` : "";
   if (m.kind === "text") return who + (m.text ?? "");
+  if (m.kind === "deleted") return who + "Se eliminó este mensaje";
   if (m.kind === "audio") return who + (m.transcript ? `🎤 ${m.transcript}` : "🎤 Nota de voz");
   return who + (kindLabel[m.kind] ?? "Mensaje") + (m.text ? `: ${m.text}` : "");
 }
 
 // ── Conversación ──────────────────────────────────────────────────────────
 
+// Reacciones iguales se juntan: 👍 2. El detalle de quién va en el título.
+function Reactions({ list }) {
+  const groups = new Map();
+  for (const r of list) groups.set(r.emoji, [...(groups.get(r.emoji) ?? []), r.who]);
+  return (
+    <div className="reactions">
+      {[...groups].map(([emoji, who]) => (
+        <span key={emoji} className="reaction" title={who.join(", ")}>
+          {emoji}{who.length > 1 && <span className="reaction-n">{who.length}</span>}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 function Bubble({ m, showSender, focused }) {
   const side = m.from_me ? "out" : "in";
   let content;
-  if (m.kind === "text") {
+  if (m.kind === "deleted") {
+    content = <p className="bubble-text deleted">Se eliminó este mensaje</p>;
+  } else if (m.kind === "text") {
     content = <p className="bubble-text">{m.text}</p>;
   } else if (m.kind === "audio") {
     content = (
@@ -121,8 +139,14 @@ function Bubble({ m, showSender, focused }) {
     <div className={`row ${side}${focused ? " focused" : ""}`} data-pk={m.pk}>
       <div className="bubble-wrap">
         {showSender && <span className="sender">{m.sender || "Desconocido"}</span>}
-        <div className={`bubble ${side} k-${m.kind}`}>{content}</div>
-        <time className="stamp">{fmtTime.format(new Date(m.ts * 1000))}</time>
+        <div className={`bubble ${side} k-${m.kind}`}>
+          {m.quoted_pk != null && (
+            <div className="quote">{m.quoted_text || kindLabel[m.quoted_kind] || "Mensaje"}</div>
+          )}
+          {content}
+        </div>
+        {m.reactions?.length > 0 && <Reactions list={m.reactions} />}
+        <time className={m.edited ? "stamp edited" : "stamp"}>{m.edited && "Editado · "}{fmtTime.format(new Date(m.ts * 1000))}</time>
       </div>
     </div>
   );

@@ -72,7 +72,7 @@ pub fn redact(text: &str) -> String {
     out.into_owned()
 }
 
-/// Aplica el filtro al texto y a la transcripción de cada mensaje.
+/// Aplica el filtro al texto, a la transcripción y a la cita de cada mensaje.
 pub fn msgs(mut list: Vec<Msg>) -> Vec<Msg> {
     for m in &mut list {
         if let Some(t) = m.text.as_deref() {
@@ -80,6 +80,9 @@ pub fn msgs(mut list: Vec<Msg>) -> Vec<Msg> {
         }
         if let Some(t) = m.transcript.as_deref() {
             m.transcript = Some(redact(t));
+        }
+        if let Some(t) = m.quoted_text.as_deref() {
+            m.quoted_text = Some(redact(t));
         }
     }
     list
@@ -122,6 +125,31 @@ mod tests {
         assert_eq!(redact("Tu código de WhatsApp es 123-456"), format!("Tu código de WhatsApp es {HIDDEN}"));
         assert_eq!(redact("OTP 482913, no lo compartas"), format!("OTP {HIDDEN}, no lo compartas"));
         assert_eq!(redact("Your verification code: 99120"), format!("Your verification code: {HIDDEN}"));
+    }
+
+    #[test]
+    fn tambien_filtra_la_cita() {
+        let m = Msg {
+            pk: 1,
+            chat_jid: "a".into(),
+            chat_name: "A".into(),
+            is_group: false,
+            sender: "A".into(),
+            from_me: false,
+            ts: 0,
+            kind: "text".into(),
+            text: Some("gracias".into()),
+            duration_s: None,
+            media_state: None,
+            transcript: None,
+            edited: false,
+            quoted_pk: Some(2),
+            quoted_kind: Some("text".into()),
+            quoted_text: Some("la clave del wifi es Perro2024!".into()),
+            reactions: Vec::new(),
+        };
+        let out = msgs(vec![m]);
+        assert_eq!(out[0].quoted_text.as_deref(), Some(format!("la clave del wifi es {HIDDEN}").as_str()));
     }
 
     #[test]

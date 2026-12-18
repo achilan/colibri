@@ -248,6 +248,7 @@ pub fn import(store: &mut Store, paths: &Paths, file: &Path, opts: &Options) -> 
             live: false,
             source: "import",
             media,
+            reactions: Vec::new(),
         });
     }
 

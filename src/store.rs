@@ -92,6 +92,40 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 "#;
 
+/// Cambios de esquema posteriores a la primera versión, en orden. Cada uno se
+/// aplica una sola vez; `PRAGMA user_version` recuerda cuántos van.
+const MIGRATIONS: &[&str] = &[
+    // 1 · Ediciones y reacciones.
+    "ALTER TABLE messages ADD COLUMN edited_ts INTEGER;
+     CREATE TABLE reactions (
+         message_pk INTEGER NOT NULL,
+         sender_jid TEXT NOT NULL,
+         from_me    INTEGER NOT NULL DEFAULT 0,
+         emoji      TEXT NOT NULL,
+         ts         INTEGER NOT NULL DEFAULT 0,
+         PRIMARY KEY (message_pk, sender_jid)
+     );",
+];
+
+/// Lleva la base a la última versión. La app y el servidor MCP pueden abrirla
+/// a la vez: la transacción inmediata hace que solo uno aplique cada cambio.
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let version = |c: &Connection| -> rusqlite::Result<usize> {
+        c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map(|v| v.max(0) as usize)
+    };
+    if version(conn)? >= MIGRATIONS.len() {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let from = version(&tx)?;
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(from) {
+        tx.execute_batch(sql).with_context(|| format!("migración {}", i + 1))?;
+        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub struct Store {
     conn: Connection,
     /// La app del dueño ve también los chats ocultos a la IA; el MCP nunca.
@@ -123,6 +157,38 @@ pub struct Msg {
     pub duration_s: Option<i64>,
     pub media_state: Option<String>,
     pub transcript: Option<String>,
+    /// Su autor lo corrigió después de enviarlo; `text` es la versión vigente.
+    pub edited: bool,
+    /// Mensaje al que responde, si lo tenemos guardado.
+    pub quoted_pk: Option<i64>,
+    pub quoted_kind: Option<String>,
+    pub quoted_text: Option<String>,
+    pub reactions: Vec<Reaction>,
+}
+
+/// Reacción a un mensaje: el emoji y quién lo puso.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Reaction {
+    pub emoji: String,
+    pub who: String,
+    pub from_me: bool,
+}
+
+/// Reacción que llega con el historial, junto a su mensaje.
+#[derive(Debug, Clone, Default)]
+pub struct NewReaction {
+    pub sender_jid: String,
+    pub from_me: bool,
+    pub emoji: String,
+    pub ts: i64,
+}
+
+/// Quién pide corregir o eliminar un mensaje. Solo su autor puede hacerlo
+/// (o, para eliminar, un administrador del grupo).
+#[derive(Debug, Clone, Copy)]
+pub struct Author<'a> {
+    pub from_me: bool,
+    pub sender_jid: &'a str,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -141,6 +207,8 @@ pub struct NewMessage {
     pub live: bool,
     pub source: &'static str,
     pub media: Option<NewMedia>,
+    /// Reacciones que ya traía (historial). Se aplican aunque el mensaje ya existiera.
+    pub reactions: Vec<NewReaction>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -210,13 +278,22 @@ SELECT m.pk, m.chat_jid,
                 CASE WHEN ch.jid LIKE '%@s.whatsapp.net' THEN ch.jid ELSE COALESCE(NULLIF(ch.name, ''), ch.jid) END),
        ch.is_group,
        COALESCE(NULLIF(c.name, ''), NULLIF(m.sender_name, ''), NULLIF(c.push_name, ''), m.sender_jid, ''),
-       m.from_me, m.ts, m.kind, m.text, md.duration_s, md.state, t.text
+       m.from_me, m.ts, m.kind, m.text, md.duration_s, md.state, t.text,
+       m.edited_ts IS NOT NULL, q.pk, q.kind, COALESCE(NULLIF(q.text, ''), qt.text),
+       (SELECT json_group_array(json_object(
+                   'emoji', r.emoji, 'from_me', json(CASE WHEN r.from_me = 1 THEN 'true' ELSE 'false' END),
+                   'who', CASE WHEN r.from_me = 1 THEN 'Tú'
+                               ELSE COALESCE(NULLIF(rc.name, ''), NULLIF(rc.push_name, ''), r.sender_jid) END))
+        FROM reactions r LEFT JOIN contacts rc ON rc.jid = r.sender_jid
+        WHERE r.message_pk = m.pk)
 FROM messages m
 JOIN chats ch ON ch.jid = m.chat_jid
 LEFT JOIN contacts cc ON cc.jid = ch.jid
 LEFT JOIN contacts c ON c.jid = m.sender_jid
 LEFT JOIN media md ON md.message_pk = m.pk
 LEFT JOIN transcripts t ON t.message_pk = m.pk
+LEFT JOIN messages q ON m.quoted_id IS NOT NULL AND q.chat_jid = m.chat_jid AND q.id = m.quoted_id
+LEFT JOIN transcripts qt ON qt.message_pk = q.pk
 WHERE ch.allowed = 1";
 
 const CHAT_SELECT: &str = "
@@ -240,6 +317,14 @@ fn pretty(name: String) -> String {
     }
 }
 
+fn reactions_from_json(json: Option<String>) -> Vec<Reaction> {
+    let mut list: Vec<Reaction> = json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+    for r in &mut list {
+        r.who = pretty(std::mem::take(&mut r.who));
+    }
+    list
+}
+
 fn row_to_msg(r: &rusqlite::Row<'_>) -> rusqlite::Result<Msg> {
     Ok(Msg {
         pk: r.get(0)?,
@@ -254,6 +339,11 @@ fn row_to_msg(r: &rusqlite::Row<'_>) -> rusqlite::Result<Msg> {
         duration_s: r.get(9)?,
         media_state: r.get(10)?,
         transcript: r.get(11)?,
+        edited: r.get::<_, i64>(12)? != 0,
+        quoted_pk: r.get(13)?,
+        quoted_kind: r.get(14)?,
+        quoted_text: r.get(15)?,
+        reactions: reactions_from_json(r.get::<_, Option<String>>(16)?),
     })
 }
 
@@ -286,11 +376,12 @@ fn like(q: &str) -> String {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let conn = Connection::open(path).with_context(|| format!("abriendo {}", path.display()))?;
+        let mut conn = Connection::open(path).with_context(|| format!("abriendo {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA).context("creando el esquema")?;
+        migrate(&mut conn).context("actualizando el esquema")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -343,7 +434,7 @@ impl Store {
         )?;
         tx.execute("UPDATE OR IGNORE messages SET chat_jid = ?2 WHERE chat_jid = ?1", [alias, jid])?;
         // Lo que no se pudo mover ya existía en el destino: es un duplicado.
-        for table in ["media", "transcripts"] {
+        for table in ["media", "transcripts", "reactions"] {
             tx.execute(
                 &format!(
                     "DELETE FROM {table} WHERE message_pk IN (SELECT pk FROM messages WHERE chat_jid = ?1)"
@@ -358,6 +449,7 @@ impl Store {
         tx.execute("DELETE FROM messages WHERE chat_jid = ?1", [alias])?;
         tx.execute("DELETE FROM chats WHERE jid = ?1", [alias])?;
         tx.execute("UPDATE messages SET sender_jid = ?2 WHERE sender_jid = ?1", [alias, jid])?;
+        tx.execute("UPDATE OR REPLACE reactions SET sender_jid = ?2 WHERE sender_jid = ?1", [alias, jid])?;
         tx.execute(
             "INSERT INTO contacts (jid, name, push_name)
              SELECT ?2, name, push_name FROM contacts WHERE jid = ?1
@@ -434,6 +526,7 @@ impl Store {
             ],
         )?;
         if inserted == 0 {
+            Self::put_reactions(conn, m)?;
             return Ok(None);
         }
         let pk = conn.last_insert_rowid();
@@ -468,7 +561,147 @@ impl Store {
                 conn.execute("UPDATE chats SET unread = unread + 1 WHERE jid = ?1", [&m.chat_jid])?;
             }
         }
+        Self::put_reactions(conn, m)?;
         Ok(Some(pk))
+    }
+
+    fn put_reactions(conn: &Connection, m: &NewMessage) -> Result<()> {
+        for r in &m.reactions {
+            Self::react(conn, &m.chat_jid, &m.id, &r.sender_jid, r.from_me, &r.emoji, r.ts)?;
+        }
+        Ok(())
+    }
+
+    // ── Cambios sobre mensajes ya guardados ───────────────────────────────
+
+    /// Clave interna de un mensaje si existe y `by` es su autor. En un chat
+    /// de dos, quien no eres tú es la otra persona, se identifique como sea.
+    fn owned_pk(conn: &Connection, chat_jid: &str, id: &str, by: Author<'_>) -> Result<Option<i64>> {
+        Ok(conn
+            .query_row(
+                "SELECT pk FROM messages
+                 WHERE chat_jid = ?1 AND id = ?2 AND from_me = ?3
+                   AND (?3 = 1 OR chat_jid NOT LIKE '%@g.us' OR sender_jid IS NULL OR sender_jid = ?4)",
+                params![chat_jid, id, by.from_me as i64, by.sender_jid],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    fn pk_of(conn: &Connection, chat_jid: &str, id: &str) -> Result<Option<i64>> {
+        Ok(conn
+            .query_row("SELECT pk FROM messages WHERE chat_jid = ?1 AND id = ?2", [chat_jid, id], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Rehace la entrada de búsqueda de un mensaje: su texto y su transcripción.
+    fn reindex(conn: &Connection, pk: i64) -> Result<()> {
+        conn.execute("DELETE FROM messages_fts WHERE rowid = ?1", [pk])?;
+        conn.execute(
+            "INSERT INTO messages_fts (rowid, body)
+             SELECT m.pk, TRIM(COALESCE(m.text, '') || ' ' || COALESCE(t.text, ''))
+             FROM messages m LEFT JOIN transcripts t ON t.message_pk = m.pk
+             WHERE m.pk = ?1 AND TRIM(COALESCE(m.text, '') || ' ' || COALESCE(t.text, '')) <> ''",
+            [pk],
+        )?;
+        Ok(())
+    }
+
+    /// El autor corrigió su mensaje: guardamos solo la versión vigente.
+    /// Devuelve si había algo que corregir.
+    pub fn apply_edit(&mut self, chat_jid: &str, id: &str, by: Author<'_>, text: Option<&str>, ts: i64) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let Some(pk) = Self::owned_pk(&tx, chat_jid, id, by)? else {
+            return Ok(false);
+        };
+        let n = tx.execute(
+            "UPDATE messages SET text = ?2, edited_ts = ?3 WHERE pk = ?1 AND kind <> 'deleted'",
+            params![pk, text, ts],
+        )?;
+        if n > 0 {
+            Self::reindex(&tx, pk)?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// Vacía un mensaje eliminado: no queda texto, transcripción, audio,
+    /// reacciones ni rastro en la búsqueda. Solo la marca de que existió.
+    fn erase(conn: &Connection, pk: i64) -> Result<()> {
+        let path: Option<String> = conn
+            .query_row("SELECT path FROM media WHERE message_pk = ?1", [pk], |r| r.get(0))
+            .optional()?
+            .flatten();
+        conn.execute(
+            "UPDATE messages SET kind = 'deleted', text = NULL, quoted_id = NULL, edited_ts = NULL WHERE pk = ?1",
+            [pk],
+        )?;
+        for table in ["media", "transcripts", "reactions"] {
+            conn.execute(&format!("DELETE FROM {table} WHERE message_pk = ?1"), [pk])?;
+        }
+        conn.execute("DELETE FROM messages_fts WHERE rowid = ?1", [pk])?;
+        if let Some(path) = path {
+            let _ = std::fs::remove_file(path);
+        }
+        Ok(())
+    }
+
+    /// «Eliminar para todos», pedido por su autor o por un administrador del
+    /// grupo (`admin`). Devuelve si había algo que eliminar.
+    pub fn apply_revoke(&mut self, chat_jid: &str, id: &str, by: Author<'_>, admin: bool) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let pk = if admin && chat_jid.ends_with("@g.us") {
+            Self::pk_of(&tx, chat_jid, id)?
+        } else {
+            Self::owned_pk(&tx, chat_jid, id, by)?
+        };
+        let Some(pk) = pk else { return Ok(false) };
+        Self::erase(&tx, pk)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// El historial del propio teléfono dice que este mensaje fue eliminado.
+    pub fn mark_deleted(&mut self, chat_jid: &str, id: &str) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let Some(pk) = Self::pk_of(&tx, chat_jid, id)? else { return Ok(false) };
+        Self::erase(&tx, pk)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// «Eliminar para mí» desde el teléfono: el mensaje desaparece por completo.
+    pub fn forget_message(&mut self, chat_jid: &str, id: &str) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let Some(pk) = Self::pk_of(&tx, chat_jid, id)? else { return Ok(false) };
+        Self::erase(&tx, pk)?;
+        tx.execute("DELETE FROM messages WHERE pk = ?1", [pk])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn react(conn: &Connection, chat_jid: &str, id: &str, sender_jid: &str, from_me: bool, emoji: &str, ts: i64) -> Result<bool> {
+        let Some(pk) = Self::pk_of(conn, chat_jid, id)? else { return Ok(false) };
+        // Un emoji puede ocupar varios caracteres, pero no es un texto libre.
+        let emoji: String = emoji.trim().chars().take(16).collect();
+        if emoji.is_empty() {
+            conn.execute("DELETE FROM reactions WHERE message_pk = ?1 AND sender_jid = ?2", params![pk, sender_jid])?;
+        } else {
+            conn.execute(
+                "INSERT INTO reactions (message_pk, sender_jid, from_me, emoji, ts) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (message_pk, sender_jid) DO UPDATE SET
+                     emoji = excluded.emoji, from_me = excluded.from_me, ts = excluded.ts
+                 WHERE excluded.ts >= reactions.ts",
+                params![pk, sender_jid, from_me as i64, emoji, ts],
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// Pone, cambia o quita (emoji vacío) la reacción de una persona a un
+    /// mensaje. Devuelve si el mensaje existe.
+    pub fn set_reaction(&self, chat_jid: &str, id: &str, sender_jid: &str, from_me: bool, emoji: &str, ts: i64) -> Result<bool> {
+        Self::react(&self.conn, chat_jid, id, sender_jid, from_me, emoji, ts)
     }
 
     /// Devuelve la clave interna si el mensaje era nuevo.
@@ -683,12 +916,14 @@ impl Store {
             .optional()?)
     }
 
-    pub fn media_downloaded(&self, pk: i64, path: &str) -> Result<()> {
-        self.conn.execute(
+    /// Devuelve `false` si el mensaje fue eliminado mientras se descargaba:
+    /// quien llama debe borrar el archivo.
+    pub fn media_downloaded(&self, pk: i64, path: &str) -> Result<bool> {
+        let n = self.conn.execute(
             "UPDATE media SET state = 'downloaded', path = ?2, error = NULL WHERE message_pk = ?1",
             params![pk, path],
         )?;
-        Ok(())
+        Ok(n > 0)
     }
 
     /// Anota un fallo; tras `max_attempts` queda como `failed`.
@@ -932,18 +1167,18 @@ impl Store {
 
     pub fn save_transcript(&mut self, pk: i64, text: &str, lang: &str, model: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
-        tx.execute(
+        // Si lo eliminaron mientras se transcribía, no se guarda nada.
+        let n = tx.execute(
             "INSERT OR REPLACE INTO transcripts (message_pk, text, lang, model, created_ts)
-             VALUES (?1, ?2, ?3, ?4, strftime('%s', 'now'))",
+             SELECT ?1, ?2, ?3, ?4, strftime('%s', 'now')
+             WHERE EXISTS (SELECT 1 FROM messages WHERE pk = ?1 AND kind <> 'deleted')",
             params![pk, text, lang, model],
         )?;
+        if n == 0 {
+            return Ok(());
+        }
         tx.execute("UPDATE media SET state = 'transcribed', error = NULL WHERE message_pk = ?1", [pk])?;
-        tx.execute("DELETE FROM messages_fts WHERE rowid = ?1", [pk])?;
-        tx.execute(
-            "INSERT INTO messages_fts (rowid, body)
-             SELECT pk, TRIM(COALESCE(text, '') || ' ' || ?2) FROM messages WHERE pk = ?1",
-            params![pk, text],
-        )?;
+        Self::reindex(&tx, pk)?;
         tx.commit()?;
         Ok(())
     }
@@ -991,7 +1226,7 @@ impl Store {
     pub fn wipe(&mut self) -> Result<()> {
         let tx = self.conn.transaction()?;
         for table in [
-            "messages_fts", "transcripts", "media", "messages", "chats", "contacts", "jid_alias", "outbox", "access_log",
+            "messages_fts", "transcripts", "media", "reactions", "messages", "chats", "contacts", "jid_alias", "outbox", "access_log",
         ] {
             tx.execute(&format!("DELETE FROM {table}"), [])?;
         }
@@ -1057,5 +1292,185 @@ mod tests {
         assert_eq!(shown(&store, "1203630@g.us"), "Familia");
         // Buscar por el nombre de la agenda encuentra el chat.
         assert_eq!(store.find_chats("ana agenda", true).unwrap().len(), 1);
+    }
+
+    const ANA: &str = "593900000001@s.whatsapp.net";
+    const GRUPO: &str = "1203630@g.us";
+    const BETO: &str = "593900000002@s.whatsapp.net";
+
+    fn text(chat: &str, id: &str, sender: &str, from_me: bool, ts: i64, body: &str) -> NewMessage {
+        NewMessage {
+            id: id.into(),
+            chat_jid: chat.into(),
+            is_group: chat.ends_with("@g.us"),
+            sender_jid: Some(sender.into()),
+            from_me,
+            ts,
+            kind: "text".into(),
+            text: Some(body.into()),
+            source: "whatsapp",
+            ..Default::default()
+        }
+    }
+
+    fn chat_msgs(store: &Store, jid: &str) -> Vec<Msg> {
+        store.read_chat(jid, None, None, None, 50).unwrap()
+    }
+
+    #[test]
+    fn una_base_anterior_se_actualiza_sin_perder_mensajes() {
+        let dir = std::env::temp_dir().join(format!("colibri-store-{}-migra", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db");
+        {
+            // Como la dejaba la versión 0.2.6: sin reacciones ni ediciones.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute("INSERT INTO chats (jid, name) VALUES (?1, 'Ana')", [ANA]).unwrap();
+            conn.execute(
+                "INSERT INTO messages (id, chat_jid, ts, kind, text) VALUES ('A1', ?1, 100, 'text', 'hola')",
+                [ANA],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let msgs = chat_msgs(&store, ANA);
+        assert_eq!(msgs.len(), 1);
+        assert!(!msgs[0].edited && msgs[0].reactions.is_empty());
+        drop(store);
+        // Abrirla otra vez no repite la migración.
+        Store::open(&path).unwrap();
+    }
+
+    #[test]
+    fn una_edicion_reemplaza_el_texto_y_la_busqueda() {
+        let mut store = temp_store("edicion");
+        store.insert_message(&text(ANA, "A1", ANA, false, 100, "nos vemos a las nueve")).unwrap();
+        let ana = Author { from_me: false, sender_jid: ANA };
+        // Tú no puedes corregir un mensaje de Ana.
+        assert!(!store.apply_edit(ANA, "A1", Author { from_me: true, sender_jid: ME_JID }, Some("x"), 150).unwrap());
+        assert!(store.apply_edit(ANA, "A1", ana, Some("nos vemos a las diez"), 160).unwrap());
+        let m = &chat_msgs(&store, ANA)[0];
+        assert_eq!(m.text.as_deref(), Some("nos vemos a las diez"));
+        assert!(m.edited);
+        assert!(store.search("nueve", None, None, None, None, 10).unwrap().is_empty());
+        assert_eq!(store.search("diez", None, None, None, None, 10).unwrap().len(), 1);
+        // Corregir algo que no tenemos no hace nada.
+        assert!(!store.apply_edit(ANA, "NO-EXISTE", ana, Some("x"), 170).unwrap());
+    }
+
+    const ME_JID: &str = "593911111111@s.whatsapp.net";
+
+    #[test]
+    fn eliminar_para_todos_no_deja_contenido() {
+        let mut store = temp_store("borrado");
+        let dir = std::env::temp_dir().join(format!("colibri-store-{}-borrado", std::process::id()));
+        let audio = dir.join("nota.ogg");
+        std::fs::write(&audio, b"audio").unwrap();
+        let mut voz = text(ANA, "A1", ANA, false, 100, "");
+        voz.kind = "audio".into();
+        voz.text = None;
+        voz.media = Some(NewMedia { state: "pending", ..Default::default() });
+        let pk = store.insert_message(&voz).unwrap().unwrap();
+        store.media_downloaded(pk, &audio.to_string_lossy()).unwrap();
+        store.save_transcript(pk, "la clave del portón es girasol", "es", "base").unwrap();
+        store.set_reaction(ANA, "A1", "me", true, "👍", 110).unwrap();
+        assert_eq!(store.search("girasol", None, None, None, None, 10).unwrap().len(), 1);
+
+        assert!(store.apply_revoke(ANA, "A1", Author { from_me: false, sender_jid: ANA }, false).unwrap());
+        let m = &chat_msgs(&store, ANA)[0];
+        assert_eq!(m.kind, "deleted");
+        assert!(m.text.is_none() && m.transcript.is_none() && m.reactions.is_empty());
+        assert!(store.search("girasol", None, None, None, None, 10).unwrap().is_empty());
+        assert!(!audio.exists(), "el audio eliminado sigue en el disco");
+        // Una transcripción que termina tarde no lo resucita.
+        store.save_transcript(pk, "la clave del portón es girasol", "es", "base").unwrap();
+        assert!(chat_msgs(&store, ANA)[0].transcript.is_none());
+        assert!(store.search("girasol", None, None, None, None, 10).unwrap().is_empty());
+        // Tampoco se puede corregir después.
+        assert!(!store.apply_edit(ANA, "A1", Author { from_me: false, sender_jid: ANA }, Some("x"), 200).unwrap());
+        // Si el historial lo vuelve a traer, sigue eliminado.
+        assert_eq!(store.insert_many(&[text(ANA, "A1", ANA, false, 100, "otra vez")]).unwrap(), 0);
+        assert_eq!(chat_msgs(&store, ANA)[0].kind, "deleted");
+    }
+
+    #[test]
+    fn en_un_grupo_solo_borra_el_autor_o_un_administrador() {
+        let mut store = temp_store("grupo");
+        store.insert_message(&text(GRUPO, "G1", ANA, false, 100, "mensaje de Ana")).unwrap();
+        store.insert_message(&text(GRUPO, "G2", ANA, false, 101, "otro de Ana")).unwrap();
+        let beto = Author { from_me: false, sender_jid: BETO };
+        assert!(!store.apply_revoke(GRUPO, "G1", beto, false).unwrap());
+        assert!(!store.apply_edit(GRUPO, "G1", beto, Some("falso"), 120).unwrap());
+        assert_eq!(chat_msgs(&store, GRUPO)[0].text.as_deref(), Some("mensaje de Ana"));
+        // Beto como administrador sí puede eliminarlo.
+        assert!(store.apply_revoke(GRUPO, "G1", beto, true).unwrap());
+        assert_eq!(chat_msgs(&store, GRUPO)[0].kind, "deleted");
+        assert!(store.apply_revoke(GRUPO, "G2", Author { from_me: false, sender_jid: ANA }, false).unwrap());
+        // «Administrador» no vale fuera de un grupo.
+        store.insert_message(&text(ANA, "A1", ME_JID, true, 100, "mío")).unwrap();
+        assert!(!store.apply_revoke(ANA, "A1", Author { from_me: false, sender_jid: ANA }, true).unwrap());
+    }
+
+    #[test]
+    fn las_reacciones_se_ponen_cambian_y_quitan() {
+        let mut store = temp_store("reacciones");
+        store.upsert_contact(ANA, Some("Ana Agenda"), None).unwrap();
+        store.insert_message(&text(GRUPO, "G1", BETO, false, 100, "llevo el postre")).unwrap();
+        assert!(store.set_reaction(GRUPO, "G1", ANA, false, "❤️", 110).unwrap());
+        assert!(store.set_reaction(GRUPO, "G1", "me", true, "👍", 111).unwrap());
+        assert!(!store.set_reaction(GRUPO, "NO-EXISTE", ANA, false, "👍", 112).unwrap());
+        let r = chat_msgs(&store, GRUPO)[0].reactions.clone();
+        assert_eq!(r.len(), 2);
+        assert!(r.contains(&Reaction { emoji: "❤️".into(), who: "Ana Agenda".into(), from_me: false }));
+        assert!(r.contains(&Reaction { emoji: "👍".into(), who: "Tú".into(), from_me: true }));
+        // Cada persona tiene una sola; una más antigua no pisa a la nueva.
+        store.set_reaction(GRUPO, "G1", ANA, false, "😂", 120).unwrap();
+        store.set_reaction(GRUPO, "G1", ANA, false, "😡", 90).unwrap();
+        store.set_reaction(GRUPO, "G1", "me", true, "", 121).unwrap();
+        let r = chat_msgs(&store, GRUPO)[0].reactions.clone();
+        assert_eq!(r, vec![Reaction { emoji: "😂".into(), who: "Ana Agenda".into(), from_me: false }]);
+        // Las que trae el historial se aplican aunque el mensaje ya estuviera.
+        let mut again = text(GRUPO, "G1", BETO, false, 100, "llevo el postre");
+        again.reactions = vec![NewReaction { sender_jid: BETO.into(), from_me: false, emoji: "🎉".into(), ts: 130 }];
+        assert_eq!(store.insert_many(&[again]).unwrap(), 0);
+        let r = chat_msgs(&store, GRUPO)[0].reactions.clone();
+        assert_eq!(r.len(), 2);
+        assert!(r.contains(&Reaction { emoji: "🎉".into(), who: "+593900000002".into(), from_me: false }));
+    }
+
+    #[test]
+    fn una_respuesta_sabe_a_que_mensaje_responde() {
+        let mut store = temp_store("citas");
+        let first = store.insert_message(&text(ANA, "A1", ANA, false, 100, "¿mañana a las 9?")).unwrap().unwrap();
+        let mut reply = text(ANA, "A2", ME_JID, true, 110, "dale");
+        reply.quoted_id = Some("A1".into());
+        store.insert_message(&reply).unwrap();
+        // Responde a algo que no tenemos guardado: sin cita.
+        let mut lost = text(ANA, "A3", ANA, false, 120, "ok");
+        lost.quoted_id = Some("ANTIGUO".into());
+        store.insert_message(&lost).unwrap();
+        let msgs = chat_msgs(&store, ANA);
+        assert_eq!(msgs[1].quoted_pk, Some(first));
+        assert_eq!(msgs[1].quoted_text.as_deref(), Some("¿mañana a las 9?"));
+        assert_eq!(msgs[2].quoted_pk, None);
+        // Si eliminan el original, la cita ya no lo repite.
+        store.mark_deleted(ANA, "A1").unwrap();
+        let m = &chat_msgs(&store, ANA)[1];
+        assert_eq!((m.quoted_kind.as_deref(), m.quoted_text.as_deref()), (Some("deleted"), None));
+    }
+
+    #[test]
+    fn eliminar_para_mi_lo_quita_del_todo() {
+        let mut store = temp_store("para-mi");
+        store.insert_message(&text(ANA, "A1", ANA, false, 100, "borrable")).unwrap();
+        store.insert_message(&text(ANA, "A2", ANA, false, 101, "se queda")).unwrap();
+        assert!(store.forget_message(ANA, "A1").unwrap());
+        assert!(!store.forget_message(ANA, "A1").unwrap());
+        let msgs = chat_msgs(&store, ANA);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text.as_deref(), Some("se queda"));
+        assert!(store.search("borrable", None, None, None, None, 10).unwrap().is_empty());
     }
 }

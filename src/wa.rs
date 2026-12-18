@@ -3,10 +3,13 @@
 //!
 //! Solo escucha. No envía mensajes, no marca nada como leído y no anuncia
 //! que estás "en línea".
+//!
+//! Lo guardado sigue al chat real: si alguien corrige un mensaje se guarda la
+//! versión nueva, y si lo elimina se borra también aquí.
 
 use crate::audio;
 use crate::paths::Paths;
-use crate::store::{DownloadJob, NewMedia, NewMessage, Store};
+use crate::store::{Author, DownloadJob, NewMedia, NewMessage, NewReaction, Store};
 use crate::timefmt;
 use anyhow::{Context, Result};
 use std::future::Future;
@@ -17,8 +20,13 @@ use whatsapp_rust::PresencePolicy;
 use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::download::{Downloadable, MediaType};
+use whatsapp_rust::wacore::types::message::EditAttribute;
 
 const MAX_DOWNLOAD_ATTEMPTS: i64 = 4;
+
+/// Con qué identidad se guardan tus propias reacciones. WhatsApp te nombra a
+/// veces por tu número y a veces por un identificador oculto; así es una sola.
+const ME: &str = "me";
 
 /// Lo que el conector le cuenta a quien lo aloja (terminal o app).
 #[derive(Debug, Clone, serde::Serialize)]
@@ -86,21 +94,38 @@ fn join_text(parts: &[Option<&str>]) -> Option<String> {
     (!v.is_empty()).then(|| v.join(" — "))
 }
 
+/// Identificador del mensaje al que este responde, sea texto, audio o foto.
+fn quoted_of(base: &wa::Message) -> Option<String> {
+    macro_rules! context {
+        ($($field:ident),+) => {
+            None$(.or_else(|| base.$field.as_option().and_then(|m| m.context_info.as_option())))+
+        };
+    }
+    let ctx: Option<&wa::ContextInfo> = context!(
+        extended_text_message,
+        audio_message,
+        image_message,
+        video_message,
+        ptv_message,
+        document_message,
+        sticker_message,
+        location_message,
+        contact_message
+    );
+    ctx?.stanza_id.as_ref().map(|s| s.to_string()).filter(|s| !s.is_empty())
+}
+
 /// Reduce un mensaje de WhatsApp a lo que guardamos: tipo, texto y audio.
 fn extract(msg: &wa::Message) -> Option<Extracted> {
     let base = msg.get_base_message();
-    let plain = |kind, text| Some(Extracted { kind, text, quoted: None, audio: None, image: None });
+    let quoted = quoted_of(base);
+    let plain = |kind, text| Some(Extracted { kind, text, quoted: quoted.clone(), audio: None, image: None });
 
     if let Some(text) = base.text_content() {
-        let quoted = base
-            .extended_text_message
-            .as_option()
-            .and_then(|e| e.context_info.as_option())
-            .and_then(|c| c.stanza_id.as_ref().map(|s| s.to_string()));
         return Some(Extracted { kind: "text", text: Some(text.to_string()), quoted, audio: None, image: None });
     }
     if let Some(a) = base.audio_message.as_option() {
-        return Some(Extracted { kind: "audio", text: None, quoted: None, audio: Some(Box::new(a.clone())), image: None });
+        return Some(Extracted { kind: "audio", text: None, quoted, audio: Some(Box::new(a.clone())), image: None });
     }
     if let Some(i) = base.image_message.as_option() {
         let image = NewMedia {
@@ -117,7 +142,7 @@ fn extract(msg: &wa::Message) -> Option<Extracted> {
         return Some(Extracted {
             kind: "image",
             text: i.caption.as_ref().map(|s| s.to_string()),
-            quoted: None,
+            quoted,
             audio: None,
             image: Some(image),
         });
@@ -144,8 +169,36 @@ fn extract(msg: &wa::Message) -> Option<Extracted> {
     if let Some(p) = base.poll_creation_message.as_option() {
         return plain("poll", p.name.as_ref().map(|s| s.to_string()));
     }
-    // Reacciones, ediciones, borrados y avisos de protocolo no se guardan.
+    // Reacciones, ediciones y borrados no son mensajes nuevos: ver `change_of`.
     None
+}
+
+/// Algo que le pasa a un mensaje ya enviado.
+enum Change {
+    Edit { id: String, text: Option<String> },
+    Revoke { id: String },
+    /// Emoji vacío: la persona quitó su reacción.
+    Reaction { id: String, emoji: String },
+}
+
+fn change_of(msg: &wa::Message) -> Option<Change> {
+    use wa::message::protocol_message::Type;
+    let base = msg.get_base_message();
+    if let Some(r) = base.reaction_message.as_option() {
+        let id = r.key.id.as_ref()?.to_string();
+        return Some(Change::Reaction { id, emoji: r.text.as_deref().unwrap_or("").to_string() });
+    }
+    let p = base.protocol_message.as_option()?;
+    let id = p.key.id.as_ref()?.to_string();
+    let kind = p.r#type?;
+    if kind == Type::Revoke {
+        Some(Change::Revoke { id })
+    } else if kind == Type::MessageEdit {
+        let text = extract(p.edited_message.as_option()?)?.text;
+        Some(Change::Edit { id, text })
+    } else {
+        None
+    }
 }
 
 fn audio_media(a: &wa::message::AudioMessage, state: &'static str) -> NewMedia {
@@ -185,7 +238,10 @@ fn save_audio(ctx: &Ctx, chat: &str, msg_id: &str, mime: Option<&str>, bytes: &[
     std::fs::create_dir_all(&dir)?;
     let file = dir.join(format!("{}.{}", safe_name(msg_id), audio_ext(mime)));
     std::fs::write(&file, bytes).with_context(|| format!("guardando {}", file.display()))?;
-    ctx.store.lock().unwrap().media_downloaded(pk, &file.to_string_lossy())?;
+    if !ctx.store.lock().unwrap().media_downloaded(pk, &file.to_string_lossy())? {
+        // Lo eliminaron mientras se descargaba: no debe quedar en el disco.
+        let _ = std::fs::remove_file(&file);
+    }
     Ok(())
 }
 
@@ -198,11 +254,15 @@ async fn ingest_live(ctx: &Arc<Ctx>, client: &Arc<Client>, m: &InboundMessage) {
     if info.is_status_stanza || ignored(&raw_chat) {
         return;
     }
-    let Some(x) = extract(&m.message) else { return };
+    let change = change_of(&m.message);
+    let x = if change.is_none() { extract(&m.message) } else { None };
+    if change.is_none() && x.is_none() {
+        return;
+    }
     let group = is_group(&raw_chat);
     let raw_sender = jid_str(&src.sender);
 
-    let (pk, chat, msg_id) = {
+    let (pk, chat, msg_id, x) = {
         let mut store = ctx.store.lock().unwrap();
         if let Some(alt) = &src.sender_alt {
             learn_pair(&mut store, &raw_sender, &jid_str(alt));
@@ -215,6 +275,27 @@ async fn ingest_live(ctx: &Arc<Ctx>, client: &Arc<Client>, m: &InboundMessage) {
         }
         let chat = store.canon(&raw_chat);
         let sender = store.canon(&raw_sender);
+        if let Some(change) = change {
+            let by = Author { from_me: src.is_from_me, sender_jid: &sender };
+            let ts = info.timestamp.as_secs();
+            let done = match &change {
+                Change::Edit { id, text } => store.apply_edit(&chat, id, by, text.as_deref(), ts),
+                Change::Revoke { id } => {
+                    // WhatsApp marca aparte el borrado hecho por un administrador.
+                    let admin = matches!(info.edit, EditAttribute::AdminRevoke);
+                    store.apply_revoke(&chat, id, by, admin)
+                }
+                Change::Reaction { id, emoji } => {
+                    let who = if src.is_from_me { ME } else { sender.as_str() };
+                    store.set_reaction(&chat, id, who, src.is_from_me, emoji, ts)
+                }
+            };
+            if let Err(e) = done {
+                log::warn!("no pude aplicar un cambio a un mensaje: {e:#}");
+            }
+            return;
+        }
+        let Some(x) = x else { return };
         let push = info.push_name.to_string();
         if !src.is_from_me && !push.trim().is_empty() {
             let _ = store.upsert_contact(&sender, None, Some(&push));
@@ -234,9 +315,10 @@ async fn ingest_live(ctx: &Arc<Ctx>, client: &Arc<Client>, m: &InboundMessage) {
             live: true,
             source: "whatsapp",
             media: x.audio.as_deref().map(|a| audio_media(a, "pending")).or_else(|| x.image.clone()),
+            reactions: Vec::new(),
         };
         match store.insert_message(&new) {
-            Ok(pk) => (pk, chat, msg_id),
+            Ok(pk) => (pk, chat, msg_id, x),
             Err(e) => {
                 log::warn!("no pude guardar un mensaje: {e:#}");
                 return;
@@ -316,12 +398,18 @@ fn ingest_history(ctx: &Ctx, h: &wa::HistorySync) -> (usize, usize) {
         chats += 1;
 
         let mut batch: Vec<NewMessage> = Vec::with_capacity(conv.messages.len());
+        let mut revoked: Vec<String> = Vec::new();
         for hm in &conv.messages {
             let Some(wmi) = hm.message.as_option() else { continue };
-            let Some(msg) = wmi.message.as_option() else { continue };
-            let Some(x) = extract(msg) else { continue };
             let key = &wmi.key;
             let Some(id) = key.id.as_deref() else { continue };
+            // El teléfono lo recuerda como «se eliminó este mensaje».
+            if wmi.message_stub_type == Some(wa::web_message_info::StubType::REVOKE) {
+                revoked.push(id.to_string());
+                continue;
+            }
+            let Some(msg) = wmi.message.as_option() else { continue };
+            let Some(x) = extract(msg) else { continue };
             let from_me = key.from_me.unwrap_or(false);
             let ts = wmi.message_timestamp.unwrap_or(0) as i64;
             let sender = if from_me {
@@ -336,6 +424,26 @@ fn ingest_history(ctx: &Ctx, h: &wa::HistorySync) -> (usize, usize) {
                 audio_media(a, if recent { "pending" } else { "skipped" })
             });
             let media = media.or_else(|| x.image.clone());
+            let reactions = wmi
+                .reactions
+                .iter()
+                .filter_map(|r| {
+                    let mine = r.key.from_me.unwrap_or(false);
+                    let who = if mine {
+                        ME.to_string()
+                    } else if group {
+                        store.canon(r.key.participant.as_deref()?)
+                    } else {
+                        chat.clone()
+                    };
+                    Some(NewReaction {
+                        sender_jid: who,
+                        from_me: mine,
+                        emoji: r.text.as_deref().unwrap_or("").to_string(),
+                        ts: r.sender_timestamp_ms.unwrap_or(0) / 1000,
+                    })
+                })
+                .collect();
             batch.push(NewMessage {
                 id: id.to_string(),
                 chat_jid: chat.clone(),
@@ -350,11 +458,15 @@ fn ingest_history(ctx: &Ctx, h: &wa::HistorySync) -> (usize, usize) {
                 live: false,
                 source: "whatsapp",
                 media,
+                reactions,
             });
         }
         match store.insert_many(&batch) {
             Ok(n) => new += n,
             Err(e) => log::warn!("historial de {chat}: {e:#}"),
+        }
+        for id in &revoked {
+            let _ = store.mark_deleted(&chat, id);
         }
     }
     (chats, new)
@@ -462,6 +574,17 @@ async fn handle(ctx: Arc<Ctx>, event: Arc<Event>, client: Arc<Client>) {
             if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
                 let jid = store.canon(&raw);
                 let _ = store.upsert_contact(&jid, Some(name), None);
+            }
+        }
+        // «Eliminar para mí» hecho en el teléfono.
+        Event::DeleteMessageForMeUpdate(u) => {
+            let gone = {
+                let mut store = ctx.store.lock().unwrap();
+                let jid = store.canon(&jid_str(&u.chat_jid));
+                store.forget_message(&jid, &u.message_id).unwrap_or(false)
+            };
+            if gone {
+                (ctx.notify)(WaEvent::Changed);
             }
         }
         Event::MarkChatAsReadUpdate(u) => {
@@ -750,5 +873,103 @@ pub fn qr_svg(code: &str) -> String {
             .light_color(qrcode::render::svg::Color("#ffffff"))
             .build(),
         Err(_) => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wa::message::protocol_message::Type;
+    use whatsapp_rust::protobuf::MessageField;
+
+    // Los tipos del protocolo no admiten `Tipo { .. }`: se parte del vacío.
+    fn key(id: &str) -> MessageField<wa::MessageKey> {
+        let mut k = wa::MessageKey::default();
+        k.id = Some(id.into());
+        MessageField::some(k)
+    }
+
+    fn text(body: &str) -> wa::Message {
+        let mut m = wa::Message::default();
+        m.conversation = Some(body.into());
+        m
+    }
+
+    fn protocol(id: &str, kind: Type, edited: Option<wa::Message>) -> wa::Message {
+        let mut p = wa::message::ProtocolMessage::default();
+        p.key = key(id);
+        p.r#type = Some(kind);
+        if let Some(e) = edited {
+            p.edited_message = MessageField::some(e);
+        }
+        let mut m = wa::Message::default();
+        m.protocol_message = MessageField::some(p);
+        m
+    }
+
+    fn reaction(emoji: &str) -> wa::Message {
+        let mut r = wa::message::ReactionMessage::default();
+        r.key = key("ABC");
+        r.text = Some(emoji.into());
+        let mut m = wa::Message::default();
+        m.reaction_message = MessageField::some(r);
+        m
+    }
+
+    fn context() -> MessageField<wa::ContextInfo> {
+        let mut c = wa::ContextInfo::default();
+        c.stanza_id = Some("ORIGINAL".into());
+        MessageField::some(c)
+    }
+
+    #[test]
+    fn un_mensaje_normal_no_es_un_cambio() {
+        let m = text("hola");
+        assert!(change_of(&m).is_none());
+        assert_eq!(extract(&m).unwrap().text.as_deref(), Some("hola"));
+    }
+
+    #[test]
+    fn reconoce_un_borrado() {
+        let m = protocol("ABC", Type::Revoke, None);
+        assert!(matches!(change_of(&m), Some(Change::Revoke { id }) if id == "ABC"));
+        assert!(extract(&m).is_none());
+    }
+
+    #[test]
+    fn reconoce_una_edicion_tambien_envuelta() {
+        let edit = protocol("ABC", Type::MessageEdit, Some(text("a las diez")));
+        let is_edit = |m: &wa::Message| {
+            matches!(change_of(m), Some(Change::Edit { id, text }) if id == "ABC" && text.as_deref() == Some("a las diez"))
+        };
+        assert!(is_edit(&edit));
+        // WhatsApp suele mandarla dentro de un envoltorio `edited_message`.
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(edit);
+        let mut wrapped = wa::Message::default();
+        wrapped.edited_message = MessageField::some(wrapper);
+        assert!(is_edit(&wrapped));
+        assert!(extract(&wrapped).is_none());
+    }
+
+    #[test]
+    fn reconoce_poner_y_quitar_una_reaccion() {
+        assert!(matches!(change_of(&reaction("👍")), Some(Change::Reaction { id, emoji }) if id == "ABC" && emoji == "👍"));
+        assert!(matches!(change_of(&reaction("")), Some(Change::Reaction { emoji, .. }) if emoji.is_empty()));
+    }
+
+    #[test]
+    fn una_respuesta_con_audio_o_foto_conserva_la_cita() {
+        let mut a = wa::message::AudioMessage::default();
+        a.context_info = context();
+        let mut audio = wa::Message::default();
+        audio.audio_message = MessageField::some(a);
+        assert_eq!(extract(&audio).unwrap().quoted.as_deref(), Some("ORIGINAL"));
+
+        let mut i = wa::message::ImageMessage::default();
+        i.context_info = context();
+        let mut image = wa::Message::default();
+        image.image_message = MessageField::some(i);
+        assert_eq!(extract(&image).unwrap().quoted.as_deref(), Some("ORIGINAL"));
     }
 }

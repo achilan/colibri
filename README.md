@@ -45,6 +45,7 @@ Pregúntale a tu IA "¿qué me escribieron hoy?", "¿qué decía el audio de mi 
 - **Las notas de voz se vuelven texto.** Whisper las transcribe en tu equipo, así que la IA las lee y puedes buscarlas por su contenido.
 - **Sirve a cualquier IA.** Claude, Cursor, LM Studio o cualquier cliente compatible con MCP. Se conecta con un botón.
 - **No deja rastro.** No marca nada como leído y no te muestra "en línea".
+- **Sigue al chat real.** Si alguien corrige un mensaje, la IA lee la versión nueva. Si lo elimina, se borra también de tu equipo, con su audio y su transcripción. Las reacciones y las respuestas a otro mensaje se conservan.
 - **Tú mandas.** Ocultas chats a la IA, ves cada consulta que hace y apruebas cada mensaje antes de que salga.
 
 ## Privacidad
@@ -183,7 +184,8 @@ Colibrí es joven. Esto es lo que está probado y lo que no:
 
 Límites conocidos:
 
-- No se guardan reacciones, ediciones ni mensajes borrados. Videos, documentos y stickers se registran sin su contenido.
+- Videos, documentos y stickers se registran sin su contenido.
+- De un mensaje corregido se guarda solo la versión vigente. Vaciar o eliminar un chat entero en el teléfono no lo borra de Colibrí; eliminar mensajes sueltos sí.
 - WhatsApp entrega un historial parcial al vincular. Lo más antiguo se completa importando chats exportados.
 - Los audios del historial se descargan si son de los últimos 30 días.
 - La base de datos no está cifrada por Colibrí: depende del cifrado de disco del sistema.
