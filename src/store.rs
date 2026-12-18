@@ -359,15 +359,53 @@ fn row_to_chat(r: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
     })
 }
 
-/// Convierte texto libre en una consulta FTS5 segura: cada palabra entre
-/// comillas, todas obligatorias.
-fn fts_query(q: &str) -> String {
+/// Una palabra de la búsqueda, ya como expresión FTS5 segura.
+struct Term {
+    fts: String,
+    /// Demasiado corta («de», «a») para buscarla suelta.
+    weak: bool,
+}
+
+/// Quita el plural a una palabra: «papeles» → «papel», «casas» → «casa».
+/// Es solo para ampliar la búsqueda; la palabra original siempre se busca.
+fn singular(word: &str) -> String {
+    let c: Vec<char> = word.chars().collect();
+    let n = c.len();
+    if n < 5 || !matches!(c[n - 1], 's' | 'S') {
+        return word.to_string();
+    }
+    let vowel = |ch: char| "aeiouáéíóúAEIOUÁÉÍÓÚ".contains(ch);
+    let cut = if n >= 7 && matches!(c[n - 2], 'e' | 'E') && !vowel(c[n - 3]) { 2 } else { 1 };
+    c[..n - cut].iter().collect()
+}
+
+/// Convierte texto libre en palabras de búsqueda. Cada una encuentra también
+/// su singular y su plural; las largas, además, cualquier palabra que empiece
+/// igual («consultorio» encuentra «consultorios»). Las cortas se buscan tal
+/// cual, para que «sol» no traiga «solo» ni «solicitud».
+fn terms(q: &str) -> Vec<Term> {
     q.split_whitespace()
-        .map(|t| t.replace('"', ""))
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{t}\""))
-        .collect::<Vec<_>>()
-        .join(" ")
+        .filter_map(|raw| {
+            let word = raw.trim_matches(|c: char| !c.is_alphanumeric()).replace('"', "");
+            if word.is_empty() {
+                return None;
+            }
+            let weak = word.chars().count() < 3;
+            if weak || !word.chars().all(char::is_alphabetic) {
+                return Some(Term { fts: format!("\"{word}\""), weak });
+            }
+            let stem = singular(&word);
+            let fts = if stem.chars().count() >= 6 {
+                format!("\"{stem}\"*")
+            } else {
+                let mut forms = vec![word.clone(), stem.clone(), format!("{stem}s"), format!("{stem}es")];
+                forms.dedup();
+                let forms: Vec<String> = forms.iter().map(|f| format!("\"{f}\"")).collect();
+                format!("({})", forms.join(" OR "))
+            };
+            Some(Term { fts, weak })
+        })
+        .collect()
 }
 
 fn like(q: &str) -> String {
@@ -800,6 +838,8 @@ impl Store {
         Ok(v)
     }
 
+    /// Mensajes que contienen todas las palabras, los más recientes primero.
+    /// No distingue mayúsculas, tildes ni plurales.
     pub fn search(
         &self,
         query: &str,
@@ -809,14 +849,90 @@ impl Store {
         until: Option<i64>,
         limit: i64,
     ) -> Result<Vec<Msg>> {
-        let fts = fts_query(query);
+        let all: Vec<String> = terms(query).into_iter().map(|t| t.fts).collect();
+        self.search_all(&all.join(" AND "), chat_jid, sender, since, until, limit)
+    }
+
+    /// Como `search`, pero si ningún mensaje tiene todas las palabras devuelve
+    /// los que tienen algunas, los más parecidos primero. El segundo valor
+    /// dice si el resultado es de ese segundo tipo.
+    pub fn search_tolerant(
+        &self,
+        query: &str,
+        chat_jid: Option<&str>,
+        sender: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        limit: i64,
+    ) -> Result<(Vec<Msg>, bool)> {
+        let exact = self.search(query, chat_jid, sender, since, until, limit)?;
+        let strong: Vec<String> = terms(query).into_iter().filter(|t| !t.weak).map(|t| t.fts).collect();
+        if !exact.is_empty() || strong.len() < 2 {
+            return Ok((exact, false));
+        }
+        let some = self.search_some(&strong.join(" OR "), chat_jid, sender, since, until, limit)?;
+        Ok((some, true))
+    }
+
+    /// Mensajes con alguna de las palabras, ordenados por FTS5: pesan más las
+    /// palabras poco comunes y cuántas de ellas aparecen.
+    fn search_some(
+        &self,
+        fts: &str,
+        chat_jid: Option<&str>,
+        sender: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<Msg>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT messages_fts.rowid
+             FROM messages_fts
+             JOIN messages m ON m.pk = messages_fts.rowid
+             JOIN chats ch ON ch.jid = m.chat_jid
+             WHERE messages_fts MATCH ?1
+               AND (?2 IS NULL OR m.chat_jid = ?2)
+               AND (?3 IS NULL OR m.ts >= ?3)
+               AND (?4 IS NULL OR m.ts <= ?4)
+               AND (ch.allowed = 1 OR ?5)
+             ORDER BY messages_fts.rank LIMIT 300",
+        )?;
+        let best: Vec<i64> = stmt
+            .query_map(params![fts, chat_jid, since, until, self.see_blocked], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if best.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut extra = format!(" AND m.pk IN ({})", vec!["?"; best.len()].join(", "));
+        let mut args: Vec<Value> = best.iter().map(|pk| (*pk).into()).collect();
+        if let Some(s) = sender.filter(|s| !s.trim().is_empty()) {
+            extra.push_str(
+                " AND COALESCE(NULLIF(c.name, ''), NULLIF(m.sender_name, ''), NULLIF(c.push_name, ''), m.sender_jid, '') LIKE ?",
+            );
+            args.push(like(s).into());
+        }
+        let mut found = self.msgs(&extra, args)?;
+        found.sort_by_key(|m| best.iter().position(|pk| *pk == m.pk));
+        found.truncate(limit.max(0) as usize);
+        Ok(found)
+    }
+
+    fn search_all(
+        &self,
+        fts: &str,
+        chat_jid: Option<&str>,
+        sender: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<Msg>> {
         if fts.is_empty() {
             return Ok(Vec::new());
         }
         let mut extra = String::from(
             " AND m.pk IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)",
         );
-        let mut args: Vec<Value> = vec![fts.into()];
+        let mut args: Vec<Value> = vec![fts.to_string().into()];
         if let Some(j) = chat_jid {
             extra.push_str(" AND m.chat_jid = ?");
             args.push(j.to_string().into());
@@ -1459,6 +1575,68 @@ mod tests {
         store.mark_deleted(ANA, "A1").unwrap();
         let m = &chat_msgs(&store, ANA)[1];
         assert_eq!((m.quoted_kind.as_deref(), m.quoted_text.as_deref()), (Some("deleted"), None));
+    }
+
+    fn found(store: &Store, q: &str) -> Vec<String> {
+        store.search(q, None, None, None, None, 20).unwrap().into_iter().filter_map(|m| m.text).collect()
+    }
+
+    #[test]
+    fn la_busqueda_no_distingue_plurales_ni_tildes() {
+        let mut store = temp_store("plurales");
+        store.insert_message(&text(ANA, "A1", ANA, false, 100, "la dirección del consultorio es Kennedy 215")).unwrap();
+        store.insert_message(&text(ANA, "A2", ANA, false, 101, "llevo los papeles")).unwrap();
+        store.insert_message(&text(ANA, "A3", ANA, false, 102, "solo quería saber si hay sol")).unwrap();
+        store.insert_message(&text(ANA, "A4", ANA, false, 103, "mi solicitud sigue en trámite")).unwrap();
+        assert_eq!(found(&store, "consultorios").len(), 1);
+        assert_eq!(found(&store, "DIRECCIONES consultorio").len(), 1);
+        assert_eq!(found(&store, "papel").len(), 1);
+        assert_eq!(found(&store, "papeles").len(), 1);
+        assert_eq!(found(&store, "tramites").len(), 1);
+        // Una palabra larga encuentra las que empiezan igual.
+        assert_eq!(found(&store, "solicitu").len(), 1);
+        // Una corta no: «sol» no es «solo» ni «solicitud».
+        assert_eq!(found(&store, "sol"), vec!["solo quería saber si hay sol"]);
+        // Los números se buscan tal cual.
+        assert_eq!(found(&store, "215").len(), 1);
+        assert!(found(&store, "21").is_empty());
+        // Signos y comillas no rompen la consulta.
+        assert_eq!(found(&store, "¿consultorio? \"kennedy\"").len(), 1);
+        assert!(found(&store, "¿? \" *").is_empty());
+        // Todas las palabras son obligatorias.
+        assert!(found(&store, "consultorio papeles").is_empty());
+    }
+
+    #[test]
+    fn si_no_hay_nada_con_todas_las_palabras_devuelve_lo_mas_parecido() {
+        let mut store = temp_store("tolerante");
+        store.upsert_chat(BETO, Some("Beto"), false, None, "whatsapp").unwrap();
+        store.insert_message(&text(ANA, "A1", ANA, false, 100, "la dirección del consultorio es Kennedy 215")).unwrap();
+        store.insert_message(&text(ANA, "A2", ANA, false, 200, "te paso la dirección luego")).unwrap();
+        store.insert_message(&text(ANA, "A3", ANA, false, 300, "nos vemos el jueves")).unwrap();
+        store.insert_message(&text(BETO, "B1", BETO, false, 400, "el consultorio abre a las ocho")).unwrap();
+        let search = |q: &str, chat: Option<&str>| {
+            let (msgs, partial) = store.search_tolerant(q, chat, None, None, None, 20).unwrap();
+            (msgs.into_iter().filter_map(|m| m.text).collect::<Vec<_>>(), partial)
+        };
+        // Con todas las palabras: tal cual, lo más reciente primero.
+        let (msgs, partial) = search("dirección", None);
+        assert_eq!((msgs.len(), partial), (2, false));
+        assert!(msgs[0].starts_with("te paso"));
+        // Ninguno dice «clínica»: gana el que tiene más de las otras palabras.
+        let (msgs, partial) = search("dirección de la clínica consultorio", None);
+        assert!(partial);
+        assert_eq!(msgs.len(), 3);
+        assert!(msgs[0].starts_with("la dirección del consultorio"));
+        // Los filtros siguen valiendo.
+        let (msgs, partial) = search("clínica consultorio", Some(BETO));
+        assert_eq!((msgs.len(), partial), (1, true));
+        // Una sola palabra sin resultados no tiene nada parecido que ofrecer.
+        assert_eq!(search("clínica", None), (vec![], false));
+        // Un chat oculto a la IA tampoco aparece por esta vía.
+        store.set_allowed(BETO, false).unwrap();
+        let (msgs, _) = search("clínica consultorio", None);
+        assert_eq!(msgs, vec!["la dirección del consultorio es Kennedy 215"]);
     }
 
     #[test]

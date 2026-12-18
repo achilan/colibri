@@ -120,7 +120,7 @@ Un solo ejecutable hace de app de escritorio y, lanzado con el argumento `mcp`, 
 |---|---|
 | `list_chats` | Chats recientes, con mensajes sin leer |
 | `read_chat` | Mensajes de un chat, con los audios ya transcritos |
-| `search_messages` | Búsqueda en mensajes y transcripciones, sin distinguir tildes |
+| `search_messages` | Búsqueda en mensajes y transcripciones, sin distinguir tildes ni plurales; si nada coincide del todo, devuelve lo más parecido |
 | `get_context` | Un mensaje con los que lo rodean |
 | `catch_up` | Lo nuevo desde una fecha, agrupado por chat |
 | `transcribe` | La transcripción de una nota de voz |
@@ -128,6 +128,8 @@ Un solo ejecutable hace de app de escritorio y, lanzado con el argumento `mcp`, 
 | `outbox_status` | Si un borrador se envió, se descartó o sigue esperando |
 | `view_image` | Una foto concreta de un chat (requiere permiso) |
 | `status` | Estado de la sincronización y de la cola de audios |
+
+Cada herramienta declara si solo lee o si actúa. Todas son de solo lectura menos `send_message`, para que tu app de IA pueda leer sin interrumpirte y preguntarte siempre antes de enviar.
 
 Para un cliente que Colibrí no conecte con un botón:
 
